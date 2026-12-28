@@ -1,0 +1,17 @@
+{
+  "hub.backHint": "Clic al centro o Esc para volver",
+  "hub.fileFallback": "Archivo",
+  "hub.kindFallback": "ARCHIVO",
+  "hint.bar": "1-8 Selección rápida  •  Rueda / Flechas Navegar  •  Clic der. Atrás  •  Esc Cerrar",
+  "hint.submenu": "1-8 Selección rápida  •  Centro / Retroceso Atrás  •  Esc Atrás",
+  "qr.preparing": "Preparando enlace y código QR…",
+  "qr.generating": "Generando QR…",
+  "qr.listening": "Esperando conexiones…",
+  "qr.scanDefault": "Escanea el código QR",
+  "qr.copyUrl": "Copiar URL",
+  "qr.copied": "¡Copiado!",
+  "qr.close": "Cerrar (Esc)",
+  "qr.stopClose": "Detener y Cerrar (Esc)",
+  "qr.expiresIn": "Expira en %1",
+  "qr.expired": "Enlace expirado"
+}

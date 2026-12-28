@@ -1,9 +1,10 @@
 [package]
 name = "omarchy-pie"
-version = "0.1.0"
+version = "2.0.0"
 edition = "2021"
-description = "Contextual radial pie menu & Swiss-army file tool for Omarchy (Hyprland + Quickshell)"
-authors = ["elyefris"]
+description = "Context-aware radial action wheel for Omarchy (Folio + Hyprland + Quickshell)"
+authors = ["Jeff Cortez"]
+license = "MIT"
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
@@ -13,7 +14,7 @@ base64 = "0.22"
 sha2 = "0.10"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 percent-encoding = "2.3"
-libc = "0.2.191"
+libc = "0.2"
 
 [profile.release]
 opt-level = 3

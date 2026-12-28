@@ -1,24 +1,17 @@
+use crate::notify;
+use crate::secure_tmp;
+use crate::share;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use image::imageops::FilterType;
 use image::{GenericImageView, ImageFormat};
-use qrcode::render::svg;
-use qrcode::QrCode;
-use serde_json::{json, Value};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, UdpSocket};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, SystemTime};
-
-pub fn notify(title: &str, body: &str) {
-    let _ = Command::new("notify-send")
-        .args(["-a", "Omarchy Pie", "-i", "document-properties", title, body])
-        .spawn();
-}
 
 pub fn wl_copy(text: &str) {
     if let Ok(mut child) = Command::new("wl-copy")
@@ -34,28 +27,142 @@ pub fn wl_copy(text: &str) {
     }
 }
 
+pub fn wl_copy_bytes(mime: &str, data: &[u8]) -> bool {
+    if let Ok(mut child) = Command::new("wl-copy")
+        .args(["--type", mime])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(data);
+        }
+        return child.wait().map(|s| s.success()).unwrap_or(false);
+    }
+    false
+}
+
+fn has_cmd(name: &str) -> bool {
+    Command::new("which")
+        .arg(name)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 fn unique_output_path(base_dir: &Path, stem: &str, ext: &str) -> PathBuf {
     let candidate = base_dir.join(format!("{}.{}", stem, ext));
-    if !candidate.exists() {
+    if !candidate.exists() && fs::symlink_metadata(&candidate).is_err() {
         return candidate;
     }
     for i in 1..1000 {
         let numbered = base_dir.join(format!("{}_{}.{}", stem, i, ext));
-        if !numbered.exists() {
+        if !numbered.exists() && fs::symlink_metadata(&numbered).is_err() {
             return numbered;
         }
     }
-    base_dir.join(format!("{}_out.{}", stem, ext))
+    base_dir.join(format!("{}_{}.{}", stem, secure_tmp::random_hex(4), ext))
 }
 
-pub fn execute_action(action_id: &str, file_path: &Path) -> Result<(), String> {
-    if !file_path.exists() {
-        let msg = format!("File does not exist: {}", file_path.display());
-        notify("Error", &msg);
+pub fn execute_action(action_id: &str, inputs: &[PathBuf]) -> Result<(), String> {
+    if inputs.is_empty() {
+        let msg = "No target files provided".to_string();
+        notify::error("Omarchy Pie", &msg, None);
         return Err(msg);
     }
 
-    let fallback_dir = crate::secure_tmp::get_secure_runtime_dir().unwrap_or_else(|_| PathBuf::from("."));
+    for p in inputs {
+        if !p.exists() {
+            let msg = format!("File does not exist: {}", p.display());
+            notify::error("Omarchy Pie", &msg, None);
+            return Err(msg);
+        }
+    }
+
+    // Actions that natively accept the whole batch at once
+    match action_id {
+        "send_localsend" => return share::send_via_localsend(inputs),
+        "share_qr" => return share::serve_file_qr(inputs),
+        "upload_0x0" => return share::upload_to_0x0(inputs),
+        "copy_path" => {
+            let joined = inputs
+                .iter()
+                .map(|p| p.to_string_lossy().to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+            wl_copy(&joined);
+            let title = if inputs.len() == 1 {
+                "Path copied"
+            } else {
+                "Paths copied"
+            };
+            let body = if inputs.len() == 1 {
+                joined
+            } else {
+                format!("{} paths copied to clipboard", inputs.len())
+            };
+            notify::info(title, &body, "󰅍");
+            return Ok(());
+        }
+        "archive_zip" if inputs.len() > 1 => return create_zip_batch(inputs),
+        "archive_zst" if inputs.len() > 1 => return create_tar_zst_batch(inputs),
+        "sha256_sum" if inputs.len() > 1 => return compute_sha256_batch(inputs),
+        "reveal_folio" => return reveal_in_folio(&inputs[0]),
+        "folio_preview" => return open_folio_preview(&inputs[0]),
+        _ => {}
+    }
+
+    // Batch loop for per-file actions
+    if inputs.len() > 1 {
+        let total = inputs.len();
+        let notif_id = notify::progress(
+            &format!("Processing {} items…", total),
+            &format!("Running {}", action_id),
+            "󰑮",
+        );
+
+        let mut ok_count = 0usize;
+        let mut last_err = String::new();
+        for p in inputs {
+            match execute_single(action_id, p, true) {
+                Ok(_) => ok_count += 1,
+                Err(e) => last_err = e,
+            }
+        }
+
+        let parent = inputs[0].parent().unwrap_or_else(|| Path::new("."));
+        if ok_count == total {
+            notify::done_dir(
+                &format!("Batch complete ({}/{})", ok_count, total),
+                "All selected items processed",
+                "󰄬",
+                notif_id,
+                parent,
+            );
+            Ok(())
+        } else if ok_count > 0 {
+            notify::done_dir(
+                &format!("Completed {}/{} items", ok_count, total),
+                &last_err,
+                "󰀪",
+                notif_id,
+                parent,
+            );
+            Ok(())
+        } else {
+            notify::error("Batch failed", &last_err, notif_id);
+            Err(last_err)
+        }
+    } else {
+        execute_single(action_id, &inputs[0], false)
+    }
+}
+
+fn execute_single(action_id: &str, file_path: &Path, quiet: bool) -> Result<(), String> {
+    let fallback_dir = secure_tmp::get_secure_runtime_dir().unwrap_or_else(|_| PathBuf::from("."));
     let parent = file_path.parent().unwrap_or(&fallback_dir);
     let stem = file_path
         .file_stem()
@@ -64,75 +171,71 @@ pub fn execute_action(action_id: &str, file_path: &Path) -> Result<(), String> {
 
     match action_id {
         // Image format conversions
-        "to_webp" => convert_image(file_path, parent, stem, "webp"),
-        "to_png" => convert_image(file_path, parent, stem, "png"),
-        "to_jpg" => convert_image(file_path, parent, stem, "jpg"),
-        "to_ico" => convert_to_ico(file_path, parent, stem),
-        "to_avif" => convert_ffmpeg(
-            file_path,
-            parent,
-            stem,
-            "avif",
-            &["-c:v", "libaom-av1", "-still-picture", "1", "-crf", "30"],
-        ),
+        "to_webp" => convert_image(file_path, parent, stem, "webp", quiet),
+        "to_png" => convert_image(file_path, parent, stem, "png", quiet),
+        "to_jpg" => convert_image(file_path, parent, stem, "jpg", quiet),
+        "to_ico" => convert_to_ico(file_path, parent, stem, quiet),
+        "to_avif" => convert_image_avif(file_path, parent, stem, quiet),
 
-        // Image compression (same resolution, lower file weight)
-        "compress_img" => compress_image_weight(file_path, parent, stem),
+        // Image optimization & scaling
+        "compress_img" => compress_image_weight(file_path, parent, stem, quiet),
+        "resize_50" | "scale_50" => scale_image_percent(file_path, parent, stem, 50, quiet),
+        "scale_75" => scale_image_percent(file_path, parent, stem, 75, quiet),
+        "scale_25" => scale_image_percent(file_path, parent, stem, 25, quiet),
+        "scale_1080" => scale_image_max_dim(file_path, parent, stem, 1920, "1080p", quiet),
+        "scale_720" => scale_image_max_dim(file_path, parent, stem, 1280, "720p", quiet),
+        "scale_square" => scale_image_square(file_path, parent, stem, 512, quiet),
 
-        // Image scaling options
-        "resize_50" | "scale_50" => scale_image_percent(file_path, parent, stem, 50),
-        "scale_75" => scale_image_percent(file_path, parent, stem, 75),
-        "scale_25" => scale_image_percent(file_path, parent, stem, 25),
-        "scale_1080" => scale_image_max_dim(file_path, parent, stem, 1920, "1080p"),
-        "scale_720" => scale_image_max_dim(file_path, parent, stem, 1280, "720p"),
-        "scale_square" => scale_image_square(file_path, parent, stem, 512),
-
-        // Image transforms & color tools
-        "img_grayscale" => transform_image(file_path, parent, stem, "grayscale"),
-        "rot_90_cw" => transform_image(file_path, parent, stem, "rot90"),
-        "rot_90_ccw" => transform_image(file_path, parent, stem, "rot270"),
-        "rot_180" => transform_image(file_path, parent, stem, "rot180"),
-        "flip_h" => transform_image(file_path, parent, stem, "fliph"),
+        // Image transforms & tools
+        "img_grayscale" => transform_image(file_path, parent, stem, "grayscale", quiet),
+        "rot_90_cw" => transform_image(file_path, parent, stem, "rot90", quiet),
+        "rot_90_ccw" => transform_image(file_path, parent, stem, "rot270", quiet),
+        "rot_180" => transform_image(file_path, parent, stem, "rot180", quiet),
+        "flip_h" => transform_image(file_path, parent, stem, "fliph", quiet),
         "extract_palette" => extract_dominant_palette(file_path),
-        "strip_exif" => strip_exif_metadata(file_path, parent, stem),
+        "strip_exif" => strip_exif_metadata(file_path, parent, stem, quiet),
+        "copy_image" => copy_image_to_clipboard(file_path),
         "ocr_text" => run_ocr(file_path),
 
-        // Filename normalization suite
-        "slugify_name" | "norm_kebab" => normalize_filename(file_path, "kebab"),
-        "norm_snake" => normalize_filename(file_path, "snake"),
-        "norm_camel" => normalize_filename(file_path, "camel"),
-        "norm_date" => normalize_filename(file_path, "date"),
-        "norm_clean" => normalize_filename(file_path, "clean"),
-        "norm_lower" => normalize_filename(file_path, "lower"),
+        // Filename normalization
+        "slugify_name" | "norm_kebab" => normalize_filename(file_path, "kebab", quiet),
+        "norm_snake" => normalize_filename(file_path, "snake", quiet),
+        "norm_camel" => normalize_filename(file_path, "camel", quiet),
+        "norm_date" => normalize_filename(file_path, "date", quiet),
+        "norm_clean" => normalize_filename(file_path, "clean", quiet),
+        "norm_lower" => normalize_filename(file_path, "lower", quiet),
 
-        // Video & Audio actions
-        "video_to_gif" => convert_video_to_gif(file_path, parent, stem),
+        // Video & Audio
+        "video_to_gif" => convert_video_to_gif(file_path, parent, stem, quiet),
         "extract_mp3" => convert_ffmpeg(
             file_path,
             parent,
             stem,
             "mp3",
             &["-vn", "-c:a", "libmp3lame", "-b:a", "192k"],
+            quiet,
         ),
-        "audio_to_wav" => convert_ffmpeg(file_path, parent, stem, "wav", &["-vn"]),
-        "audio_to_flac" => convert_ffmpeg(file_path, parent, stem, "flac", &["-vn", "-c:a", "flac"]),
+        "audio_to_wav" => convert_ffmpeg(file_path, parent, stem, "wav", &["-vn"], quiet),
+        "audio_to_flac" => convert_ffmpeg(file_path, parent, stem, "flac", &["-vn", "-c:a", "flac"], quiet),
         "audio_to_opus" => convert_ffmpeg(
             file_path,
             parent,
             stem,
             "opus",
             &["-vn", "-c:a", "libopus", "-b:a", "96k"],
+            quiet,
         ),
-        "audio_normalize" => normalize_audio(file_path, parent, stem),
-        "compress_discord" => compress_video(file_path, parent, stem),
-        "mute_video" => mute_video(file_path, parent, stem),
-        "video_thumbnail" => extract_video_frame(file_path, parent, stem),
+        "audio_normalize" => normalize_audio(file_path, parent, stem, quiet),
+        "compress_discord" => compress_video(file_path, parent, stem, quiet),
+        "mute_video" => mute_video(file_path, parent, stem, quiet),
+        "video_thumbnail" => extract_video_frame(file_path, parent, stem, quiet),
         "video_to_mp4" => convert_ffmpeg(
             file_path,
             parent,
             stem,
             "mp4",
             &["-c:v", "libx264", "-preset", "fast", "-c:a", "aac"],
+            quiet,
         ),
         "video_to_webm" => convert_ffmpeg(
             file_path,
@@ -140,10 +243,12 @@ pub fn execute_action(action_id: &str, file_path: &Path) -> Result<(), String> {
             stem,
             "webm",
             &["-c:v", "libvpx-vp9", "-crf", "32", "-b:v", "0", "-c:a", "libopus"],
+            quiet,
         ),
 
         // Documents, Data, Configs & Code
         "pdf_to_png" => convert_pdf_to_png(file_path, parent, stem),
+        "pdf_to_text" => extract_pdf_text(file_path),
         "csv_to_json" => convert_csv_to_json(file_path, parent, stem),
         "file_stats" => compute_file_stats(file_path),
         "json_pretty" => format_json_file(file_path, parent, stem, true),
@@ -156,82 +261,151 @@ pub fn execute_action(action_id: &str, file_path: &Path) -> Result<(), String> {
         "open_blender" => open_in_blender(file_path),
 
         // Archives
-        "archive_zip" => create_zip(file_path, parent, stem),
-        "archive_zst" => create_tar_zst(file_path, parent, stem),
+        "archive_zip" => create_zip_single(file_path, parent, stem),
+        "archive_zst" => create_tar_zst_single(file_path, parent, stem),
         "extract_archive" => extract_archive(file_path, parent, stem),
         "list_archive" => list_archive_contents(file_path),
 
-        // Universal Dev & Share
-        "send_localsend" => send_via_localsend(file_path),
+        // Universal
         "copy_data_uri" => copy_as_data_uri(file_path),
-        "copy_path" => {
-            let s = file_path.to_string_lossy().to_string();
-            wl_copy(&s);
-            notify("Path copied", &s);
-            Ok(())
-        }
         "sha256_sum" => compute_sha256_or_dir_size(file_path),
         "open_terminal" => open_in_terminal(file_path),
         "open_nvim" => open_in_nvim(file_path),
-        "share_qr" => serve_file_qr(file_path),
-        "upload_0x0" => upload_to_0x0(file_path),
+
         other => {
             let msg = format!("Unknown action: {}", other);
-            notify("Omarchy Pie", &msg);
+            notify::error("Omarchy Pie", &msg, None);
             Err(msg)
         }
     }
 }
 
-fn send_via_localsend(input: &Path) -> Result<(), String> {
-    let path_str = input.to_string_lossy().to_string();
-    notify(
-        "Sending via LocalSend…",
-        &input.file_name().unwrap_or_default().to_string_lossy(),
-    );
-
-    // Use Omarchy's systemd-run pattern for LocalSend headless send
-    let status = Command::new("systemd-run")
-        .args([
-            "--user",
-            "--quiet",
-            "--collect",
-            "localsend",
-            "--headless",
-            "send",
-            &path_str,
-        ])
-        .status();
-
-    if status.map(|s| s.success()).unwrap_or(false) {
-        return Ok(());
-    }
-
-    // Fallback to direct launch via uwsm-app
+fn reveal_in_folio(input: &Path) -> Result<(), String> {
+    let dir = if input.is_dir() {
+        input
+    } else {
+        input.parent().unwrap_or_else(|| Path::new("."))
+    };
     let _ = Command::new("uwsm-app")
-        .args(["--", "localsend", &path_str])
-        .spawn()
-        .map_err(|e| format!("Could not start LocalSend: {}", e))?;
-
+        .args(["--", "folio", dir.to_str().unwrap_or(".")])
+        .spawn();
     Ok(())
 }
 
-fn convert_image(input: &Path, parent: &Path, stem: &str, target_ext: &str) -> Result<(), String> {
+fn open_folio_preview(input: &Path) -> Result<(), String> {
+    let _ = Command::new("uwsm-app")
+        .args(["--", "folio", "preview", input.to_str().unwrap_or("")])
+        .spawn();
+    Ok(())
+}
+
+fn copy_image_to_clipboard(input: &Path) -> Result<(), String> {
+    let ext = input
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+
+    if ext == "png" {
+        let data = fs::read(input).map_err(|e| e.to_string())?;
+        if wl_copy_bytes("image/png", &data) {
+            notify::info(
+                "Image copied to clipboard",
+                &input.file_name().unwrap_or_default().to_string_lossy(),
+                "󰅍",
+            );
+            return Ok(());
+        }
+    }
+
+    // Encode any image format to PNG bytes for Wayland clipboard compatibility
+    let mut png_bytes = Vec::new();
+    if let Ok(img) = image::open(input) {
+        let mut cursor = std::io::Cursor::new(&mut png_bytes);
+        img.write_to(&mut cursor, ImageFormat::Png)
+            .map_err(|e| e.to_string())?;
+    } else if has_cmd("magick") {
+        let out = Command::new("magick")
+            .args([input.to_str().unwrap_or(""), "png:-"])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err("Failed to render image to PNG for clipboard".to_string());
+        }
+        png_bytes = out.stdout;
+    } else {
+        return Err("Unsupported image format for clipboard copy".to_string());
+    }
+
+    if wl_copy_bytes("image/png", &png_bytes) {
+        notify::info(
+            "Image copied to clipboard",
+            &input.file_name().unwrap_or_default().to_string_lossy(),
+            "󰅍",
+        );
+        Ok(())
+    } else {
+        Err("wl-copy failed".to_string())
+    }
+}
+
+fn convert_image(
+    input: &Path,
+    parent: &Path,
+    stem: &str,
+    target_ext: &str,
+    quiet: bool,
+) -> Result<(), String> {
     let output = unique_output_path(parent, stem, target_ext);
-    notify(
-        "Converting image…",
-        &format!(
-            "{} ➔ {}",
-            input.file_name().unwrap_or_default().to_string_lossy(),
-            output.file_name().unwrap_or_default().to_string_lossy()
-        ),
-    );
+    let notif_id = if !quiet {
+        notify::progress(
+            "Converting image…",
+            &format!(
+                "{} ➔ {}",
+                input.file_name().unwrap_or_default().to_string_lossy(),
+                output.file_name().unwrap_or_default().to_string_lossy()
+            ),
+            "󰋩",
+        )
+    } else {
+        None
+    };
 
     let in_ext = input
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_lowercase();
+
+    // Prefer ImageMagick for formats the pure-Rust image crate doesn't decode (SVG, HEIC, JXL, AVIF)
+    let needs_magick = matches!(in_ext.as_str(), "svg" | "heic" | "heif" | "jxl" | "avif");
+    if needs_magick && has_cmd("magick") {
+        let status = Command::new("magick")
+            .args([
+                input.to_str().unwrap_or(""),
+                "-auto-orient",
+                output.to_str().unwrap_or(""),
+            ])
+            .status()
+            .map_err(|e| e.to_string())?;
+        if status.success() && output.is_file() {
+            if !quiet {
+                wl_copy(&output.to_string_lossy());
+                notify::done_file(
+                    "Conversion completed",
+                    &format!(
+                        "{} (path copied)",
+                        output.file_name().unwrap_or_default().to_string_lossy()
+                    ),
+                    "󰄬",
+                    notif_id,
+                    &output,
+                    true,
+                );
+            }
+            return Ok(());
+        }
+    }
 
     if in_ext != "svg" {
         if let Ok(img) = image::open(input) {
@@ -242,38 +416,104 @@ fn convert_image(input: &Path, parent: &Path, stem: &str, target_ext: &str) -> R
                 _ => ImageFormat::Png,
             };
             if img.save_with_format(&output, fmt).is_ok() {
-                let out_str = output.to_string_lossy().to_string();
-                wl_copy(&out_str);
-                notify(
-                    "Conversion completed",
-                    &format!(
-                        "Saved to {}\n(Path copied to clipboard)",
-                        output.file_name().unwrap_or_default().to_string_lossy()
-                    ),
-                );
+                if !quiet {
+                    wl_copy(&output.to_string_lossy());
+                    notify::done_file(
+                        "Conversion completed",
+                        &format!(
+                            "{} (path copied)",
+                            output.file_name().unwrap_or_default().to_string_lossy()
+                        ),
+                        "󰄬",
+                        notif_id,
+                        &output,
+                        true,
+                    );
+                }
                 return Ok(());
             }
         }
     }
 
-    convert_ffmpeg(input, parent, stem, target_ext, &[])
+    convert_ffmpeg(input, parent, stem, target_ext, &[], quiet)
 }
 
-fn convert_to_ico(input: &Path, parent: &Path, stem: &str) -> Result<(), String> {
+fn convert_image_avif(input: &Path, parent: &Path, stem: &str, quiet: bool) -> Result<(), String> {
+    if has_cmd("magick") {
+        let output = unique_output_path(parent, stem, "avif");
+        let notif_id = if !quiet {
+            notify::progress(
+                "Converting to AVIF…",
+                &output.file_name().unwrap_or_default().to_string_lossy(),
+                "󰋩",
+            )
+        } else {
+            None
+        };
+        if Command::new("magick")
+            .args([
+                input.to_str().unwrap_or(""),
+                "-auto-orient",
+                "-quality",
+                "65",
+                output.to_str().unwrap_or(""),
+            ])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+            && output.is_file()
+        {
+            if !quiet {
+                wl_copy(&output.to_string_lossy());
+                notify::done_file(
+                    "AVIF ready",
+                    &output.file_name().unwrap_or_default().to_string_lossy(),
+                    "󰄬",
+                    notif_id,
+                    &output,
+                    false,
+                );
+            }
+            return Ok(());
+        }
+    }
+
+    convert_ffmpeg(
+        input,
+        parent,
+        stem,
+        "avif",
+        &["-c:v", "libaom-av1", "-still-picture", "1", "-crf", "30"],
+        quiet,
+    )
+}
+
+fn convert_to_ico(input: &Path, parent: &Path, stem: &str, quiet: bool) -> Result<(), String> {
     let output = unique_output_path(parent, stem, "ico");
     let img = image::open(input).map_err(|e| format!("Could not open image: {}", e))?;
     let icon = img.resize_exact(64, 64, FilterType::Lanczos3);
     icon.save_with_format(&output, ImageFormat::Ico)
         .map_err(|e| format!("Error saving ICO: {}", e))?;
-    wl_copy(&output.to_string_lossy());
-    notify(
-        "Favicon .ICO created (64×64)",
-        &output.file_name().unwrap_or_default().to_string_lossy(),
-    );
+    if !quiet {
+        wl_copy(&output.to_string_lossy());
+        notify::done_file(
+            "Favicon .ICO created (64×64)",
+            &output.file_name().unwrap_or_default().to_string_lossy(),
+            "󰀻",
+            None,
+            &output,
+            false,
+        );
+    }
     Ok(())
 }
 
-fn compress_image_weight(input: &Path, parent: &Path, stem: &str) -> Result<(), String> {
+fn compress_image_weight(
+    input: &Path,
+    parent: &Path,
+    stem: &str,
+    quiet: bool,
+) -> Result<(), String> {
     let orig_size = fs::metadata(input).map(|m| m.len()).unwrap_or(1);
     let ext = input
         .extension()
@@ -281,22 +521,36 @@ fn compress_image_weight(input: &Path, parent: &Path, stem: &str) -> Result<(), 
         .unwrap_or("jpg")
         .to_lowercase();
 
-    // Keep exact resolution, optimize compression via FFmpeg / WebP / JPEG quality 76
-    let out_ext = if ext == "png" { "webp" } else { &ext };
+    let out_ext = if ext == "png" { "webp" } else { ext.as_str() };
     let output = unique_output_path(parent, &format!("{}_opt", stem), out_ext);
 
-    let extra: Vec<&str> = match out_ext {
-        "jpg" | "jpeg" => vec!["-q:v", "6"],
-        "webp" => vec!["-quality", "78"],
-        _ => vec![],
+    let ok = if has_cmd("magick") {
+        let mut cmd = Command::new("magick");
+        cmd.args([input.to_str().unwrap_or(""), "-auto-orient", "-strip"]);
+        match out_ext {
+            "jpg" | "jpeg" => {
+                cmd.args(["-quality", "80", "-sampling-factor", "4:2:0"]);
+            }
+            "webp" => {
+                cmd.args(["-quality", "78"]);
+            }
+            _ => {}
+        }
+        cmd.arg(output.to_str().unwrap_or(""));
+        cmd.output().map(|o| o.status.success()).unwrap_or(false)
+    } else {
+        let extra: Vec<&str> = match out_ext {
+            "jpg" | "jpeg" => vec!["-q:v", "6"],
+            "webp" => vec!["-quality", "78"],
+            _ => vec![],
+        };
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args(["-y", "-i", input.to_str().unwrap_or("")]);
+        cmd.args(&extra);
+        cmd.arg(output.to_str().unwrap_or(""));
+        cmd.output().map(|o| o.status.success()).unwrap_or(false)
     };
 
-    let mut cmd = Command::new("ffmpeg");
-    cmd.args(["-y", "-i", input.to_str().unwrap_or("")]);
-    cmd.args(&extra);
-    cmd.arg(output.to_str().unwrap_or(""));
-
-    let ok = cmd.output().map(|o| o.status.success()).unwrap_or(false);
     if !ok {
         let img = image::open(input).map_err(|e| e.to_string())?;
         img.save(&output).map_err(|e| e.to_string())?;
@@ -309,17 +563,23 @@ fn compress_image_weight(input: &Path, parent: &Path, stem: &str) -> Result<(), 
         0
     };
 
-    wl_copy(&output.to_string_lossy());
-    notify(
-        "Image compressed (same resolution)",
-        &format!(
-            "{} ➔ {} (-{}%)\n{}",
-            crate::context::format_size(orig_size),
-            crate::context::format_size(new_size),
-            saved_pct,
-            output.file_name().unwrap_or_default().to_string_lossy()
-        ),
-    );
+    if !quiet {
+        wl_copy(&output.to_string_lossy());
+        notify::done_file(
+            "Image optimized",
+            &format!(
+                "{} ➔ {} (-{}%) • {}",
+                crate::context::format_size(orig_size),
+                crate::context::format_size(new_size),
+                saved_pct,
+                output.file_name().unwrap_or_default().to_string_lossy()
+            ),
+            "󰗄",
+            None,
+            &output,
+            true,
+        );
+    }
     Ok(())
 }
 
@@ -328,6 +588,7 @@ fn scale_image_percent(
     parent: &Path,
     stem: &str,
     pct: u32,
+    quiet: bool,
 ) -> Result<(), String> {
     let ext = input
         .extension()
@@ -344,18 +605,24 @@ fn scale_image_percent(
         .save(&output)
         .map_err(|e| format!("Error saving image: {}", e))?;
 
-    wl_copy(&output.to_string_lossy());
-    notify(
-        &format!("Image scaled to {}%", pct),
-        &format!(
-            "{}×{} ➔ {}×{} ({})",
-            img.width(),
-            img.height(),
-            new_w,
-            new_h,
-            output.file_name().unwrap_or_default().to_string_lossy()
-        ),
-    );
+    if !quiet {
+        wl_copy(&output.to_string_lossy());
+        notify::done_file(
+            &format!("Scaled to {}%", pct),
+            &format!(
+                "{}×{} ➔ {}×{} • {}",
+                img.width(),
+                img.height(),
+                new_w,
+                new_h,
+                output.file_name().unwrap_or_default().to_string_lossy()
+            ),
+            "󰩨",
+            None,
+            &output,
+            true,
+        );
+    }
     Ok(())
 }
 
@@ -365,6 +632,7 @@ fn scale_image_max_dim(
     stem: &str,
     max_dim: u32,
     tag: &str,
+    quiet: bool,
 ) -> Result<(), String> {
     let ext = input
         .extension()
@@ -379,16 +647,22 @@ fn scale_image_max_dim(
         .save(&output)
         .map_err(|e| format!("Error saving image: {}", e))?;
 
-    wl_copy(&output.to_string_lossy());
-    notify(
-        &format!("Image fitted to {}", tag),
-        &format!(
-            "{}×{} ➔ {}",
-            resized.width(),
-            resized.height(),
-            output.file_name().unwrap_or_default().to_string_lossy()
-        ),
-    );
+    if !quiet {
+        wl_copy(&output.to_string_lossy());
+        notify::done_file(
+            &format!("Fitted to {}", tag),
+            &format!(
+                "{}×{} • {}",
+                resized.width(),
+                resized.height(),
+                output.file_name().unwrap_or_default().to_string_lossy()
+            ),
+            "󰍹",
+            None,
+            &output,
+            true,
+        );
+    }
     Ok(())
 }
 
@@ -397,6 +671,7 @@ fn scale_image_square(
     parent: &Path,
     stem: &str,
     side: u32,
+    quiet: bool,
 ) -> Result<(), String> {
     let ext = input
         .extension()
@@ -416,15 +691,27 @@ fn scale_image_square(
         .save(&output)
         .map_err(|e| format!("Error saving avatar: {}", e))?;
 
-    wl_copy(&output.to_string_lossy());
-    notify(
-        &format!("Avatar {}×{} created", side, side),
-        &output.file_name().unwrap_or_default().to_string_lossy(),
-    );
+    if !quiet {
+        wl_copy(&output.to_string_lossy());
+        notify::done_file(
+            &format!("Avatar {}×{} created", side, side),
+            &output.file_name().unwrap_or_default().to_string_lossy(),
+            "󰆞",
+            None,
+            &output,
+            true,
+        );
+    }
     Ok(())
 }
 
-fn transform_image(input: &Path, parent: &Path, stem: &str, op: &str) -> Result<(), String> {
+fn transform_image(
+    input: &Path,
+    parent: &Path,
+    stem: &str,
+    op: &str,
+    quiet: bool,
+) -> Result<(), String> {
     let ext = input
         .extension()
         .and_then(|e| e.to_str())
@@ -445,11 +732,17 @@ fn transform_image(input: &Path, parent: &Path, stem: &str, op: &str) -> Result<
     out_img
         .save(&output)
         .map_err(|e| format!("Error saving image: {}", e))?;
-    wl_copy(&output.to_string_lossy());
-    notify(
-        "Transformation completed",
-        &output.file_name().unwrap_or_default().to_string_lossy(),
-    );
+    if !quiet {
+        wl_copy(&output.to_string_lossy());
+        notify::done_file(
+            "Transformation completed",
+            &output.file_name().unwrap_or_default().to_string_lossy(),
+            "󰑵",
+            None,
+            &output,
+            true,
+        );
+    }
     Ok(())
 }
 
@@ -462,7 +755,6 @@ fn extract_dominant_palette(input: &Path) -> Result<(), String> {
         if pixel[3] < 128 {
             continue;
         }
-        // Quantize to 24-step buckets so similar shades group together
         let r = (pixel[0] / 24) * 24;
         let g = (pixel[1] / 24) * 24;
         let b = (pixel[2] / 24) * 24;
@@ -480,11 +772,16 @@ fn extract_dominant_palette(input: &Path) -> Result<(), String> {
 
     let result = hex_colors.join("  ");
     wl_copy(&result);
-    notify("HEX palette copied to clipboard", &result);
+    notify::info("HEX palette copied", &result, "󰏘");
     Ok(())
 }
 
-fn strip_exif_metadata(input: &Path, parent: &Path, stem: &str) -> Result<(), String> {
+fn strip_exif_metadata(
+    input: &Path,
+    parent: &Path,
+    stem: &str,
+    quiet: bool,
+) -> Result<(), String> {
     let ext = input
         .extension()
         .and_then(|e| e.to_str())
@@ -492,23 +789,46 @@ fn strip_exif_metadata(input: &Path, parent: &Path, stem: &str) -> Result<(), St
         .to_lowercase();
     let output = unique_output_path(parent, &format!("{}_clean", stem), &ext);
 
-    let img = image::open(input).map_err(|e| format!("Error reading image: {}", e))?;
-    img.save(&output)
-        .map_err(|e| format!("Error saving clean image: {}", e))?;
+    let stripped = if has_cmd("magick") {
+        Command::new("magick")
+            .args([
+                input.to_str().unwrap_or(""),
+                "-auto-orient",
+                "-strip",
+                output.to_str().unwrap_or(""),
+            ])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    } else {
+        false
+    };
 
-    wl_copy(&output.to_string_lossy());
-    notify(
-        "EXIF metadata stripped",
-        &format!(
-            "Clean file: {}",
-            output.file_name().unwrap_or_default().to_string_lossy()
-        ),
-    );
+    if !stripped {
+        let img = image::open(input).map_err(|e| format!("Error reading image: {}", e))?;
+        img.save(&output)
+            .map_err(|e| format!("Error saving clean image: {}", e))?;
+    }
+
+    if !quiet {
+        wl_copy(&output.to_string_lossy());
+        notify::done_file(
+            "EXIF metadata stripped",
+            &format!(
+                "Clean file: {}",
+                output.file_name().unwrap_or_default().to_string_lossy()
+            ),
+            "󰒃",
+            None,
+            &output,
+            true,
+        );
+    }
     Ok(())
 }
 
 fn run_ocr(input: &Path) -> Result<(), String> {
-    notify("Running OCR…", "Extracting text with Tesseract");
+    let notif_id = notify::progress("Running OCR…", "Extracting text with Tesseract", "󰗊");
     let output = Command::new("tesseract")
         .args([input.to_str().unwrap_or(""), "stdout"])
         .output()
@@ -516,29 +836,44 @@ fn run_ocr(input: &Path) -> Result<(), String> {
 
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
-        notify("OCR Error", &err);
+        notify::error("OCR Error", &err, notif_id);
         return Err(err.to_string());
     }
 
     let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if text.is_empty() {
-        notify(
-            "OCR: No Results",
+        notify::send(
+            "OCR: No text found",
             "No legible text was detected in the image.",
+            "󰗊",
+            notif_id,
+            None,
+            None,
+            None,
         );
         return Ok(());
     }
 
     wl_copy(&text);
     let preview: String = text.chars().take(90).collect();
-    notify(
+    notify::send(
         "Text extracted to clipboard",
-        &format!("\"{}…\" ({} characters)", preview.replace('\n', " "), text.len()),
+        &format!("\"{}…\" ({} chars)", preview.replace('\n', " "), text.len()),
+        "󰄬",
+        notif_id,
+        None,
+        None,
+        None,
     );
     Ok(())
 }
 
-fn extract_video_frame(input: &Path, parent: &Path, stem: &str) -> Result<(), String> {
+fn extract_video_frame(
+    input: &Path,
+    parent: &Path,
+    stem: &str,
+    quiet: bool,
+) -> Result<(), String> {
     let output = unique_output_path(parent, &format!("{}_frame", stem), "png");
     let res = Command::new("ffmpeg")
         .args([
@@ -567,29 +902,34 @@ fn extract_video_frame(input: &Path, parent: &Path, stem: &str) -> Result<(), St
             .status();
     }
 
-    wl_copy(&output.to_string_lossy());
-    notify(
-        "Frame captured",
-        &output.file_name().unwrap_or_default().to_string_lossy(),
-    );
+    if !quiet {
+        wl_copy(&output.to_string_lossy());
+        notify::done_file(
+            "Frame captured",
+            &output.file_name().unwrap_or_default().to_string_lossy(),
+            "󰄀",
+            None,
+            &output,
+            true,
+        );
+    }
     Ok(())
 }
 
-fn normalize_audio(input: &Path, parent: &Path, stem: &str) -> Result<(), String> {
-    let ext = input
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("mp3");
+fn normalize_audio(input: &Path, parent: &Path, stem: &str, quiet: bool) -> Result<(), String> {
+    let ext = input.extension().and_then(|e| e.to_str()).unwrap_or("mp3");
     convert_ffmpeg(
         input,
         parent,
         &format!("{}_norm", stem),
         ext,
         &["-af", "loudnorm=I=-16:TP=-1.5:LRA=11"],
+        quiet,
     )
 }
 
 fn convert_pdf_to_png(input: &Path, parent: &Path, stem: &str) -> Result<(), String> {
+    let notif_id = notify::progress("Exporting PDF pages…", stem, "󰈦");
     let out_prefix = parent.join(format!("{}_page", stem));
     if let Ok(status) = Command::new("pdftoppm")
         .args([
@@ -602,9 +942,12 @@ fn convert_pdf_to_png(input: &Path, parent: &Path, stem: &str) -> Result<(), Str
         .status()
     {
         if status.success() {
-            notify(
+            notify::done_dir(
                 "PDF exported to PNG",
-                &format!("Pages saved as {}_page-*.png", stem),
+                &format!("Saved as {}_page-*.png", stem),
+                "󰄬",
+                notif_id,
+                parent,
             );
             return Ok(());
         }
@@ -615,7 +958,48 @@ fn convert_pdf_to_png(input: &Path, parent: &Path, stem: &str) -> Result<(), Str
         &format!("{}_page1", stem),
         "png",
         &["-frames:v", "1"],
+        false,
     )
+}
+
+fn extract_pdf_text(input: &Path) -> Result<(), String> {
+    let notif_id = notify::progress("Extracting PDF text…", "Running pdftotext", "󰗊");
+    let out = Command::new("pdftotext")
+        .args([input.to_str().unwrap_or(""), "-"])
+        .output()
+        .map_err(|e| format!("pdftotext failed: {}", e))?;
+
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        notify::error("PDF text error", &err, notif_id);
+        return Err(err.to_string());
+    }
+
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if text.is_empty() {
+        notify::send(
+            "PDF has no selectable text",
+            "Try exporting to PNG and running OCR.",
+            "󰈦",
+            notif_id,
+            None,
+            None,
+            None,
+        );
+        return Ok(());
+    }
+
+    wl_copy(&text);
+    notify::send(
+        "PDF text copied to clipboard",
+        &format!("{} characters extracted", text.len()),
+        "󰄬",
+        notif_id,
+        None,
+        None,
+        None,
+    );
+    Ok(())
 }
 
 fn split_csv_line(line: &str, delim: char) -> Vec<String> {
@@ -687,13 +1071,17 @@ fn convert_csv_to_json(input: &Path, parent: &Path, stem: &str) -> Result<(), St
         .map_err(|e| format!("Error serializing JSON: {}", e))?;
     fs::write(&output, json_text).map_err(|e| e.to_string())?;
     wl_copy(&output.to_string_lossy());
-    notify(
+    notify::done_file(
         "CSV converted to JSON",
         &format!(
             "{} rows ➔ {}",
             rows.len(),
             output.file_name().unwrap_or_default().to_string_lossy()
         ),
+        "󰘦",
+        None,
+        &output,
+        false,
     );
     Ok(())
 }
@@ -722,7 +1110,7 @@ fn compute_file_stats(input: &Path) -> Result<(), String> {
         format!("{} lines • {} words", lines_count, words_count)
     };
     wl_copy(&summary);
-    notify("File statistics (copied)", &summary);
+    notify::info("File statistics (copied)", &summary, "󰈙");
     Ok(())
 }
 
@@ -746,18 +1134,25 @@ fn format_json_file(
     let output = unique_output_path(parent, &format!("{}_{}", stem, suffix), "json");
     fs::write(&output, &formatted).map_err(|e| e.to_string())?;
     wl_copy(&formatted);
-    notify(
-        if pretty {
-            "JSON formatted"
-        } else {
-            "JSON minified"
-        },
+    notify::done_file(
+        if pretty { "JSON formatted" } else { "JSON minified" },
         &format!(
-            "Saved to {} and copied to clipboard",
+            "Saved {} (copied to clipboard)",
             output.file_name().unwrap_or_default().to_string_lossy()
         ),
+        "󰘦",
+        None,
+        &output,
+        false,
     );
     Ok(())
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
 }
 
 fn convert_md_to_html(input: &Path, parent: &Path, stem: &str) -> Result<(), String> {
@@ -767,30 +1162,35 @@ fn convert_md_to_html(input: &Path, parent: &Path, stem: &str) -> Result<(), Str
     let mut body = String::new();
     for line in md.lines() {
         if let Some(h) = line.strip_prefix("### ") {
-            body.push_str(&format!("<h3>{}</h3>\n", h));
+            body.push_str(&format!("<h3>{}</h3>\n", html_escape(h)));
         } else if let Some(h) = line.strip_prefix("## ") {
-            body.push_str(&format!("<h2>{}</h2>\n", h));
+            body.push_str(&format!("<h2>{}</h2>\n", html_escape(h)));
         } else if let Some(h) = line.strip_prefix("# ") {
-            body.push_str(&format!("<h1>{}</h1>\n", h));
+            body.push_str(&format!("<h1>{}</h1>\n", html_escape(h)));
         } else if let Some(li) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
-            body.push_str(&format!("<li>{}</li>\n", li));
+            body.push_str(&format!("<li>{}</li>\n", html_escape(li)));
         } else if line.trim().is_empty() {
             body.push_str("<br/>\n");
         } else {
-            body.push_str(&format!("<p>{}</p>\n", line));
+            body.push_str(&format!("<p>{}</p>\n", html_escape(line)));
         }
     }
 
     let html = format!(
         "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>{}</title>\n<style>body{{font-family:system-ui,-apple-system,sans-serif;max-width:780px;margin:40px auto;padding:0 20px;line-height:1.6;background:#111318;color:#e2e4e9}}h1,h2,h3{{color:#89b4fa}}code,pre{{background:#1e1e2e;padding:2px 6px;border-radius:4px}}</style>\n</head>\n<body>\n{}\n</body>\n</html>",
-        stem, body
+        html_escape(stem),
+        body
     );
 
     fs::write(&output, html).map_err(|e| e.to_string())?;
     wl_copy(&output.to_string_lossy());
-    notify(
+    notify::done_file(
         "Markdown exported to HTML",
         &output.file_name().unwrap_or_default().to_string_lossy(),
+        "󰌝",
+        None,
+        &output,
+        false,
     );
     Ok(())
 }
@@ -798,14 +1198,15 @@ fn convert_md_to_html(input: &Path, parent: &Path, stem: &str) -> Result<(), Str
 fn copy_text_content(input: &Path) -> Result<(), String> {
     let text = fs::read_to_string(input).map_err(|e| format!("Error reading text: {}", e))?;
     wl_copy(&text);
-    notify(
+    notify::info(
         "Content copied to clipboard",
         &format!("{} characters copied", text.len()),
+        "󰅍",
     );
     Ok(())
 }
 
-fn make_executable(input: &Path) -> Result<(), String> {
+pub fn make_executable(input: &Path) -> Result<(), String> {
     let meta = fs::metadata(input).map_err(|e| e.to_string())?;
     let mut perms = meta.permissions();
     let mode = perms.mode();
@@ -818,12 +1219,13 @@ fn make_executable(input: &Path) -> Result<(), String> {
     }
     perms.set_mode(new_mode);
     fs::set_permissions(input, perms).map_err(|e| e.to_string())?;
-    notify(
+    notify::info(
         "Permissions updated",
         &format!(
             "chmod +x applied to {}",
             input.file_name().unwrap_or_default().to_string_lossy()
         ),
+        "󰒓",
     );
     Ok(())
 }
@@ -841,11 +1243,7 @@ fn run_script_in_terminal(input: &Path) -> Result<(), String> {
         "lua" => "lua",
         _ => "bash",
     };
-    let cmd_str = format!(
-        "{} '{}'; echo ''; read -p 'Press Enter to close...'",
-        runner,
-        input.to_string_lossy()
-    );
+    // Pass runner and script path as positional parameters ($1, $2) — zero shell interpolation!
     let _ = Command::new("uwsm-app")
         .args([
             "--",
@@ -854,7 +1252,10 @@ fn run_script_in_terminal(input: &Path) -> Result<(), String> {
             "-e",
             "bash",
             "-c",
-            &cmd_str,
+            "\"$1\" \"$2\"; echo ''; read -rp 'Press Enter to close...'",
+            "_",
+            runner,
+            input.to_str().unwrap_or(""),
         ])
         .spawn();
     Ok(())
@@ -863,9 +1264,10 @@ fn run_script_in_terminal(input: &Path) -> Result<(), String> {
 fn run_binary_direct(input: &Path) -> Result<(), String> {
     let _ = make_executable(input);
     let _ = Command::new(input).spawn();
-    notify(
+    notify::info(
         "Launching application",
         &input.file_name().unwrap_or_default().to_string_lossy(),
+        "󰐊",
     );
     Ok(())
 }
@@ -874,9 +1276,10 @@ fn open_in_blender(input: &Path) -> Result<(), String> {
     let _ = Command::new("uwsm-app")
         .args(["--", "blender", input.to_str().unwrap_or("")])
         .spawn();
-    notify(
+    notify::info(
         "Opening in Blender",
         &input.file_name().unwrap_or_default().to_string_lossy(),
+        "󰂫",
     );
     Ok(())
 }
@@ -897,9 +1300,10 @@ fn list_archive_contents(input: &Path) -> Result<(), String> {
         let text = String::from_utf8_lossy(&o.stdout);
         let count = text.lines().count();
         wl_copy(&text);
-        notify(
+        notify::info(
             "Archive contents (copied)",
             &format!("{} entries listed to clipboard", count),
+            "󰈙",
         );
         return Ok(());
     }
@@ -909,8 +1313,8 @@ fn list_archive_contents(input: &Path) -> Result<(), String> {
 fn copy_as_data_uri(input: &Path) -> Result<(), String> {
     let bytes = fs::read(input).map_err(|e| format!("Could not read file: {}", e))?;
     if bytes.len() > 25 * 1024 * 1024 {
-        let msg = "File exceeds 25 MB size limit for clipboard Data URI".to_string();
-        notify("File too large", &msg);
+        let msg = "File exceeds 25 MB limit for clipboard Data URI".to_string();
+        notify::error("File too large", &msg, None);
         return Err(msg);
     }
 
@@ -937,13 +1341,48 @@ fn copy_as_data_uri(input: &Path) -> Result<(), String> {
     };
 
     wl_copy(&final_str);
-    notify(
+    notify::info(
         if mime.is_some() {
             "Data URI copied"
         } else {
             "Base64 copied"
         },
-        &format!("{} characters copied to clipboard", final_str.len()),
+        &format!("{} characters copied", final_str.len()),
+        "󰘦",
+    );
+    Ok(())
+}
+
+fn sha256_file(input: &Path) -> Result<String, String> {
+    let mut file = File::open(input).map_err(|e| e.to_string())?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 65536];
+    loop {
+        let n = file.read(&mut buffer).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buffer[..n]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn compute_sha256_batch(inputs: &[PathBuf]) -> Result<(), String> {
+    let mut lines = Vec::new();
+    for p in inputs {
+        if p.is_file() {
+            if let Ok(hash) = sha256_file(p) {
+                let name = p.file_name().unwrap_or_default().to_string_lossy();
+                lines.push(format!("{}  {}", hash, name));
+            }
+        }
+    }
+    let out = lines.join("\n");
+    wl_copy(&out);
+    notify::info(
+        "SHA-256 checksums copied",
+        &format!("{} files hashed to clipboard", lines.len()),
+        "󰒃",
     );
     Ok(())
 }
@@ -960,25 +1399,16 @@ fn compute_sha256_or_dir_size(input: &Path) -> Result<(), String> {
             .unwrap_or("0B")
             .to_string();
         wl_copy(&info);
-        notify("Folder size", &format!("Total: {} (copied)", info));
+        notify::info("Folder size", &format!("Total: {} (copied)", info), "󰋊");
         return Ok(());
     }
 
-    let mut file = File::open(input).map_err(|e| e.to_string())?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 65536];
-    loop {
-        let n = file.read(&mut buffer).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buffer[..n]);
-    }
-    let hash = format!("{:x}", hasher.finalize());
+    let hash = sha256_file(input)?;
     wl_copy(&hash);
-    notify(
+    notify::info(
         "SHA-256 copied to clipboard",
         &format!("{}…{}", &hash[..12], &hash[hash.len() - 12..]),
+        "󰒃",
     );
     Ok(())
 }
@@ -998,7 +1428,6 @@ fn tokenize_words(s: &str) -> Vec<String> {
             _ => None,
         };
         if let Some(c) = mapped {
-            // Split camelCase boundary if uppercase follows lowercase
             if c.is_ascii_uppercase()
                 && current
                     .chars()
@@ -1021,8 +1450,13 @@ fn tokenize_words(s: &str) -> Vec<String> {
     words
 }
 
-fn slugify_string(s: &str) -> String {
-    tokenize_words(s).join("-")
+pub fn slugify_string(s: &str) -> String {
+    let out = tokenize_words(s).join("-");
+    if out.is_empty() {
+        "file".to_string()
+    } else {
+        out
+    }
 }
 
 fn current_iso_date() -> String {
@@ -1032,10 +1466,10 @@ fn current_iso_date() -> String {
             return s;
         }
     }
-    "2026-10-20".to_string()
+    "2026-12-27".to_string()
 }
 
-fn normalize_filename(input: &Path, mode: &str) -> Result<(), String> {
+fn normalize_filename(input: &Path, mode: &str, quiet: bool) -> Result<(), String> {
     let parent = input.parent().unwrap_or_else(|| Path::new("."));
     let stem = input
         .file_stem()
@@ -1071,13 +1505,12 @@ fn normalize_filename(input: &Path, mode: &str) -> Result<(), String> {
             }
         }
         "clean" => {
-            // Strip common clutter words: copy, copia, whatsapp, at, final, duplicate numbers
             let filtered: Vec<String> = words
                 .into_iter()
                 .filter(|w| {
                     !matches!(
                         w.as_str(),
-                        "copy" | "copia" | "of" | "de" | "at" | "the" | "1" | "2" | "3"
+                        "copy" | "copia" | "of" | "de" | "at" | "the" | "whatsapp" | "1" | "2" | "3"
                     )
                 })
                 .collect();
@@ -1106,7 +1539,9 @@ fn normalize_filename(input: &Path, mode: &str) -> Result<(), String> {
     };
 
     if new_path == input {
-        notify("Filename normalized", "The file already has that format.");
+        if !quiet {
+            notify::info("Filename normalized", "Already matches that format.", "󰑕");
+        }
         return Ok(());
     }
     if new_path.exists() {
@@ -1114,19 +1549,27 @@ fn normalize_filename(input: &Path, mode: &str) -> Result<(), String> {
             "Already exists: {}",
             new_path.file_name().unwrap_or_default().to_string_lossy()
         );
-        notify("Could not rename", &msg);
+        if !quiet {
+            notify::error("Could not rename", &msg, None);
+        }
         return Err(msg);
     }
 
     fs::rename(input, &new_path).map_err(|e| format!("Error renaming: {}", e))?;
-    wl_copy(&new_path.to_string_lossy());
-    notify(
-        &format!("Renamed ({})", mode),
-        &format!(
-            "➔ {}",
-            new_path.file_name().unwrap_or_default().to_string_lossy()
-        ),
-    );
+    if !quiet {
+        wl_copy(&new_path.to_string_lossy());
+        notify::done_file(
+            &format!("Renamed ({})", mode),
+            &format!(
+                "➔ {}",
+                new_path.file_name().unwrap_or_default().to_string_lossy()
+            ),
+            "󰑕",
+            None,
+            &new_path,
+            false,
+        );
+    }
     Ok(())
 }
 
@@ -1136,45 +1579,68 @@ fn convert_ffmpeg(
     stem: &str,
     target_ext: &str,
     extra_args: &[&str],
+    quiet: bool,
 ) -> Result<(), String> {
     let output = unique_output_path(parent, stem, target_ext);
-    notify(
-        "Processing with FFmpeg…",
-        &format!(
-            "Generating {}",
-            output.file_name().unwrap_or_default().to_string_lossy()
-        ),
-    );
+    let notif_id = if !quiet {
+        notify::progress(
+            "Processing with FFmpeg…",
+            &format!(
+                "Generating {}",
+                output.file_name().unwrap_or_default().to_string_lossy()
+            ),
+            "󰕧",
+        )
+    } else {
+        None
+    };
 
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-y", "-i", input.to_str().unwrap_or("")]);
     cmd.args(extra_args);
     cmd.arg(output.to_str().unwrap_or(""));
 
-    let res = cmd.output().map_err(|e| format!("Error executing ffmpeg: {}", e))?;
+    let res = cmd
+        .output()
+        .map_err(|e| format!("Error executing ffmpeg: {}", e))?;
     if !res.status.success() {
         let err = String::from_utf8_lossy(&res.stderr);
-        notify("Conversion error", "FFmpeg returned an error.");
+        if !quiet {
+            notify::error("Conversion error", "FFmpeg returned an error.", notif_id);
+        }
         return Err(err.to_string());
     }
 
-    wl_copy(&output.to_string_lossy());
-    notify(
-        "Conversion ready",
-        &format!(
-            "Saved: {}",
-            output.file_name().unwrap_or_default().to_string_lossy()
-        ),
-    );
+    if !quiet {
+        wl_copy(&output.to_string_lossy());
+        notify::done_file(
+            "Conversion ready",
+            &output.file_name().unwrap_or_default().to_string_lossy(),
+            "󰄬",
+            notif_id,
+            &output,
+            false,
+        );
+    }
     Ok(())
 }
 
-fn convert_video_to_gif(input: &Path, parent: &Path, stem: &str) -> Result<(), String> {
+fn convert_video_to_gif(
+    input: &Path,
+    parent: &Path,
+    stem: &str,
+    quiet: bool,
+) -> Result<(), String> {
     let output = unique_output_path(parent, stem, "gif");
-    notify(
-        "Generating animated GIF…",
-        "Optimizing color palette with FFmpeg",
-    );
+    let notif_id = if !quiet {
+        notify::progress(
+            "Generating animated GIF…",
+            "Optimizing color palette with FFmpeg",
+            "󰵸",
+        )
+    } else {
+        None
+    };
 
     let filter = "fps=15,scale=640:-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse";
     let res = Command::new("ffmpeg")
@@ -1192,27 +1658,37 @@ fn convert_video_to_gif(input: &Path, parent: &Path, stem: &str) -> Result<(), S
         .map_err(|e| e.to_string())?;
 
     if !res.status.success() {
-        notify("Error creating GIF", "Could not convert video to GIF.");
+        if !quiet {
+            notify::error("Error creating GIF", "Could not convert video to GIF.", notif_id);
+        }
         return Err("ffmpeg gif failed".to_string());
     }
 
-    wl_copy(&output.to_string_lossy());
-    notify(
-        "GIF created successfully",
-        &format!(
-            "{} (Path copied to clipboard)",
-            output.file_name().unwrap_or_default().to_string_lossy()
-        ),
-    );
+    if !quiet {
+        wl_copy(&output.to_string_lossy());
+        notify::done_file(
+            "GIF created",
+            &output.file_name().unwrap_or_default().to_string_lossy(),
+            "󰵸",
+            notif_id,
+            &output,
+            true,
+        );
+    }
     Ok(())
 }
 
-fn compress_video(input: &Path, parent: &Path, stem: &str) -> Result<(), String> {
+fn compress_video(input: &Path, parent: &Path, stem: &str, quiet: bool) -> Result<(), String> {
     let output = unique_output_path(parent, &format!("{}_compact", stem), "mp4");
-    notify(
-        "Compressing video…",
-        "Re-encoding to lightweight H.264 for easy sharing",
-    );
+    let notif_id = if !quiet {
+        notify::progress(
+            "Compressing video…",
+            "Encoding lightweight H.264 (<720p)",
+            "󰙯",
+        )
+    } else {
+        None
+    };
 
     let res = Command::new("ffmpeg")
         .args([
@@ -1237,45 +1713,52 @@ fn compress_video(input: &Path, parent: &Path, stem: &str) -> Result<(), String>
         .map_err(|e| e.to_string())?;
 
     if !res.status.success() {
-        notify("Error compressing", "FFmpeg failed to compress video.");
+        if !quiet {
+            notify::error("Error compressing", "FFmpeg failed to compress video.", notif_id);
+        }
         return Err("compress failed".to_string());
     }
 
-    let size_str = fs::metadata(&output)
-        .map(|m| crate::context::format_size(m.len()))
-        .unwrap_or_default();
-    wl_copy(&output.to_string_lossy());
-    notify(
-        "Compressed video ready",
-        &format!(
-            "{} ({})",
-            output.file_name().unwrap_or_default().to_string_lossy(),
-            size_str
-        ),
-    );
+    if !quiet {
+        let size_str = fs::metadata(&output)
+            .map(|m| crate::context::format_size(m.len()))
+            .unwrap_or_default();
+        wl_copy(&output.to_string_lossy());
+        notify::done_file(
+            "Compressed video ready",
+            &format!(
+                "{} ({})",
+                output.file_name().unwrap_or_default().to_string_lossy(),
+                size_str
+            ),
+            "󰄬",
+            notif_id,
+            &output,
+            false,
+        );
+    }
     Ok(())
 }
 
-fn mute_video(input: &Path, parent: &Path, stem: &str) -> Result<(), String> {
-    let ext = input
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("mp4");
+fn mute_video(input: &Path, parent: &Path, stem: &str, quiet: bool) -> Result<(), String> {
+    let ext = input.extension().and_then(|e| e.to_str()).unwrap_or("mp4");
     convert_ffmpeg(
         input,
         parent,
         &format!("{}_muted", stem),
         ext,
         &["-c:v", "copy", "-an"],
+        quiet,
     )
 }
 
-fn create_zip(input: &Path, parent: &Path, stem: &str) -> Result<(), String> {
+fn create_zip_single(input: &Path, parent: &Path, stem: &str) -> Result<(), String> {
     let output = unique_output_path(parent, stem, "zip");
     let file_name = input
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(".");
+    let notif_id = notify::progress("Creating ZIP archive…", file_name, "󰗄");
 
     let res = Command::new("zip")
         .current_dir(parent)
@@ -1284,24 +1767,73 @@ fn create_zip(input: &Path, parent: &Path, stem: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
 
     if !res.status.success() {
-        notify("Error creating ZIP", "The zip command returned an error.");
+        notify::error("Error creating ZIP", "zip returned an error.", notif_id);
         return Err("zip failed".to_string());
     }
 
     wl_copy(&output.to_string_lossy());
-    notify(
+    notify::done_file(
         "ZIP archive created",
         &output.file_name().unwrap_or_default().to_string_lossy(),
+        "󰗄",
+        notif_id,
+        &output,
+        false,
     );
     Ok(())
 }
 
-fn create_tar_zst(input: &Path, parent: &Path, stem: &str) -> Result<(), String> {
+fn create_zip_batch(inputs: &[PathBuf]) -> Result<(), String> {
+    let parent = inputs[0].parent().unwrap_or_else(|| Path::new("."));
+    let output = unique_output_path(parent, &format!("archive_{}_items", inputs.len()), "zip");
+    let notif_id = notify::progress(
+        "Creating ZIP archive…",
+        &format!("Bundling {} items", inputs.len()),
+        "󰗄",
+    );
+
+    let all_same_parent = inputs.iter().all(|p| p.parent() == Some(parent));
+    let mut cmd = Command::new("zip");
+    if all_same_parent {
+        cmd.current_dir(parent)
+            .args(["-r", "-q", output.to_str().unwrap_or("")]);
+        for p in inputs {
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                cmd.arg(name);
+            }
+        }
+    } else {
+        cmd.args(["-r", "-q", "-j", output.to_str().unwrap_or("")]);
+        for p in inputs {
+            cmd.arg(p);
+        }
+    }
+
+    let res = cmd.output().map_err(|e| e.to_string())?;
+    if !res.status.success() {
+        notify::error("Error creating ZIP", "zip returned an error.", notif_id);
+        return Err("zip batch failed".to_string());
+    }
+
+    wl_copy(&output.to_string_lossy());
+    notify::done_file(
+        "ZIP archive created",
+        &output.file_name().unwrap_or_default().to_string_lossy(),
+        "󰗄",
+        notif_id,
+        &output,
+        false,
+    );
+    Ok(())
+}
+
+fn create_tar_zst_single(input: &Path, parent: &Path, stem: &str) -> Result<(), String> {
     let output = unique_output_path(parent, stem, "tar.zst");
     let file_name = input
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(".");
+    let notif_id = notify::progress("Creating .tar.zst…", file_name, "󰀼");
 
     let res = Command::new("tar")
         .current_dir(parent)
@@ -1310,22 +1842,71 @@ fn create_tar_zst(input: &Path, parent: &Path, stem: &str) -> Result<(), String>
         .map_err(|e| e.to_string())?;
 
     if !res.status.success() {
-        notify("Error creating .tar.zst", "The tar command returned an error.");
+        notify::error("Error creating .tar.zst", "tar returned an error.", notif_id);
         return Err("tar.zst failed".to_string());
     }
 
     wl_copy(&output.to_string_lossy());
-    notify(
+    notify::done_file(
         ".tar.zst package created",
         &output.file_name().unwrap_or_default().to_string_lossy(),
+        "󰀼",
+        notif_id,
+        &output,
+        false,
+    );
+    Ok(())
+}
+
+fn create_tar_zst_batch(inputs: &[PathBuf]) -> Result<(), String> {
+    let parent = inputs[0].parent().unwrap_or_else(|| Path::new("."));
+    let output = unique_output_path(parent, &format!("archive_{}_items", inputs.len()), "tar.zst");
+    let notif_id = notify::progress(
+        "Creating .tar.zst…",
+        &format!("Compressing {} items", inputs.len()),
+        "󰀼",
+    );
+
+    let mut cmd = Command::new("tar");
+    cmd.current_dir(parent)
+        .args(["--zstd", "-cf", output.to_str().unwrap_or("")]);
+    for p in inputs {
+        if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+            cmd.arg(name);
+        }
+    }
+
+    let res = cmd.output().map_err(|e| e.to_string())?;
+    if !res.status.success() {
+        notify::error("Error creating .tar.zst", "tar returned an error.", notif_id);
+        return Err("tar.zst batch failed".to_string());
+    }
+
+    wl_copy(&output.to_string_lossy());
+    notify::done_file(
+        ".tar.zst package created",
+        &output.file_name().unwrap_or_default().to_string_lossy(),
+        "󰀼",
+        notif_id,
+        &output,
+        false,
     );
     Ok(())
 }
 
 fn extract_archive(input: &Path, parent: &Path, stem: &str) -> Result<(), String> {
     let clean_stem = stem.strip_suffix(".tar").unwrap_or(stem);
-    let out_dir = parent.join(format!("{}_extracted", clean_stem));
+    let out_dir = unique_output_path(parent, &format!("{}_extracted", clean_stem), "")
+        .with_extension("");
+    // Strip trailing dot if any
+    let out_dir = PathBuf::from(out_dir.to_string_lossy().trim_end_matches('.'));
     fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+
+    let notif_id = notify::progress(
+        "Extracting archive…",
+        &input.file_name().unwrap_or_default().to_string_lossy(),
+        "󰿺",
+    );
 
     let name_lower = input.to_string_lossy().to_lowercase();
     let status = if name_lower.ends_with(".zip") {
@@ -1351,17 +1932,20 @@ fn extract_archive(input: &Path, parent: &Path, stem: &str) -> Result<(), String
     match status {
         Ok(s) if s.success() => {
             wl_copy(&out_dir.to_string_lossy());
-            notify(
+            notify::done_dir(
                 "Archive extracted",
                 &format!(
                     "Folder: {}",
                     out_dir.file_name().unwrap_or_default().to_string_lossy()
                 ),
+                "󰿺",
+                notif_id,
+                &out_dir,
             );
             Ok(())
         }
         _ => {
-            notify("Error extracting", "Could not decompress archive.");
+            notify::error("Error extracting", "Could not decompress archive.", notif_id);
             Err("extract failed".to_string())
         }
     }
@@ -1402,213 +1986,32 @@ fn open_in_nvim(input: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn detect_lan_ip() -> String {
-    if let Ok(socket) = UdpSocket::bind("0.0.0.0:0") {
-        if socket.connect("8.8.8.8:80").is_ok() {
-            if let Ok(addr) = socket.local_addr() {
-                return addr.ip().to_string();
-            }
-        }
-    }
-    "127.0.0.1".to_string()
-}
-
-fn generate_qr_svg(url: &str, dir: &Path, prefix: &str) -> Result<PathBuf, String> {
-    let code = QrCode::new(url.as_bytes()).map_err(|e| e.to_string())?;
-    let svg_xml = code
-        .render()
-        .min_dimensions(240, 240)
-        .dark_color(svg::Color("#111318"))
-        .light_color(svg::Color("#ffffff"))
-        .build();
-    crate::secure_tmp::write_private_file(dir, prefix, "svg", svg_xml.as_bytes())
-}
-
-fn push_qr_to_shell(url: &str, qr_path: &Path, subtitle: &str) {
-    let payload = json!({
-        "url": url,
-        "qrPath": qr_path.to_string_lossy(),
-        "subtitle": subtitle
-    })
-    .to_string();
-
-    if let Ok(runtime_dir) = crate::secure_tmp::get_secure_runtime_dir() {
-        use std::os::unix::fs::OpenOptionsExt;
-        let _ = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(runtime_dir.join("qr_state.json"))
-            .and_then(|mut f| f.write_all(payload.as_bytes()));
-    }
-
-    for id in ["io.github.jeffcortez23.omarchy-pie", "elyefris.pie"] {
-        let _ = Command::new("/usr/share/omarchy/bin/omarchy-shell")
-            .env("OMARCHY_PATH", "/usr/share/omarchy")
-            .args(["shell", "call", id, "showQr", &payload])
-            .status();
-    }
-}
-
-fn upload_to_0x0(input: &Path) -> Result<(), String> {
-    let runtime_dir = crate::secure_tmp::get_secure_runtime_dir()?;
-
-    let res = Command::new("curl")
-        .args([
-            "-sS",
-            "-A",
-            "omarchy-pie/0.1",
-            "-F",
-            &format!("file=@{}", input.to_string_lossy()),
-            "https://0x0.st",
-        ])
-        .output()
-        .map_err(|e| e.to_string())?;
-
-    let url = String::from_utf8_lossy(&res.stdout).trim().to_string();
-    if !res.status.success() || !url.starts_with("http") {
-        notify(
-            "0x0.st unavailable",
-            "Falling back to local Wi-Fi QR server",
-        );
-        return serve_file_qr(input);
-    }
-
-    let qr_path = generate_qr_svg(&url, &runtime_dir, "qr_cloud")?;
-    wl_copy(&url);
-    push_qr_to_shell(&url, &qr_path, "Public link on 0x0.st (copied)");
-    notify("Uploaded to 0x0.st", &format!("{} (copied to clipboard)", url));
-    Ok(())
-}
-
-fn serve_file_qr(input: &Path) -> Result<(), String> {
-    let runtime_dir = crate::secure_tmp::get_secure_runtime_dir()?;
-
-    let pid_file = runtime_dir.join("server.pid");
-    if let Ok(old_pid) = fs::read_to_string(&pid_file) {
-        let old_pid = old_pid.trim();
-        if !old_pid.is_empty() && old_pid != std::process::id().to_string() {
-            let _ = Command::new("kill").arg(old_pid).status();
-        }
-    }
-    use std::os::unix::fs::OpenOptionsExt;
-    if let Ok(mut f) = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&pid_file)
-    {
-        let _ = f.write_all(std::process::id().to_string().as_bytes());
-    }
-
-    let serve_target: PathBuf = if input.is_dir() {
-        let stem = input
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("folder");
-        let (_, zip_path) = crate::secure_tmp::create_private_file(&runtime_dir, stem, "zip")?;
-        let parent = input.parent().unwrap_or_else(|| Path::new("."));
-        let _ = Command::new("zip")
-            .current_dir(parent)
-            .args(["-r", "-q", zip_path.to_str().unwrap_or(""), stem])
-            .status();
-        zip_path
-    } else {
-        input.to_path_buf()
-    };
-
-    let listener = TcpListener::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
-    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-    let lan_ip = detect_lan_ip();
-    let file_name = serve_target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("download.bin");
-    let safe_name = slugify_string(
-        serve_target
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("file"),
-    );
-    let ext = serve_target
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("bin");
-
-    let url = format!("http://{}:{}/{}.{}", lan_ip, port, safe_name, ext);
-    let qr_path = generate_qr_svg(&url, &runtime_dir, "qr_wifi")?;
-
-    wl_copy(&url);
-    push_qr_to_shell(&url, &qr_path, "Scan with your phone on same Wi-Fi network");
-
-    let _ = listener.set_nonblocking(true);
-    let start = SystemTime::now();
-    let deadline = Duration::from_secs(600);
-    let mut served_count = 0;
-
-    while start.elapsed().unwrap_or(Duration::ZERO) < deadline && served_count < 8 {
-        match listener.accept() {
-            Ok((mut stream, peer)) => {
-                served_count += 1;
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                let mut reader = BufReader::new(&stream);
-                let mut request_line = String::new();
-                let _ = reader.read_line(&mut request_line);
-
-                if request_line.contains("favicon.ico") {
-                    let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
-                    continue;
-                }
-
-                if let Ok(mut f) = File::open(&serve_target) {
-                    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-                    let headers = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nContent-Disposition: attachment; filename=\"{}\"\r\nConnection: close\r\n\r\n",
-                        len, file_name
-                    );
-                    if stream.write_all(headers.as_bytes()).is_ok() {
-                        if std::io::copy(&mut f, &mut stream).is_ok() {
-                            notify(
-                                "File downloaded via Wi-Fi",
-                                &format!("Sent to {}", peer.ip()),
-                            );
-                        }
-                    }
-                }
-            }
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            Err(_) => break,
-        }
-    }
-
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn test_make_executable_preserves_owner_only_isolation() {
-        let dir = crate::secure_tmp::get_secure_runtime_dir().expect("get runtime dir");
-        let path = crate::secure_tmp::write_private_file(&dir, "script", "sh", b"#!/bin/sh\necho ok\n")
+        let dir = secure_tmp::get_secure_runtime_dir().expect("get runtime dir");
+        let path = secure_tmp::write_private_file(&dir, "script", "sh", b"#!/bin/sh\necho ok\n")
             .expect("write script");
 
-        // Initial permissions must be 0600
         let initial_mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(initial_mode, 0o600);
 
-        // Run make_executable
         make_executable(&path).expect("make_executable");
 
-        // Updated permissions must be 0700 (owner execute only, no group or other access)
         let updated_mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(updated_mode, 0o700, "private 0600 file must become 0700, not 0755");
 
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_html_escape_prevents_xss() {
+        assert_eq!(
+            html_escape("<script>alert(\"x\")</script>"),
+            "&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;"
+        );
     }
 }

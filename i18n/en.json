@@ -1,0 +1,17 @@
+{
+  "hub.backHint": "Click center or Esc to go back",
+  "hub.fileFallback": "File",
+  "hub.kindFallback": "FILE",
+  "hint.bar": "1-8 Quick select  •  Scroll / Arrows Navigate  •  Right-click Back  •  Esc Close",
+  "hint.submenu": "1-8 Quick select  •  Center / Backspace Back  •  Esc Back",
+  "qr.preparing": "Preparing link and QR code…",
+  "qr.generating": "Generating QR…",
+  "qr.listening": "Listening for connections…",
+  "qr.scanDefault": "Scan QR code",
+  "qr.copyUrl": "Copy URL",
+  "qr.copied": "Copied!",
+  "qr.close": "Close (Esc)",
+  "qr.stopClose": "Stop & Close (Esc)",
+  "qr.expiresIn": "Expires in %1",
+  "qr.expired": "Share link expired"
+}

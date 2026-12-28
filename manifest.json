@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "io.github.jeffcortez23.omarchy-pie",
   "name": "Omarchy Pie",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "author": "Jeff Cortez",
   "license": "MIT",
-  "description": "Contextual radial pie menu for file conversions, image scaling/compression, EXIF privacy, filename normalization, OCR, LocalSend, and instant Wi-Fi QR sharing.",
+  "description": "Context-aware radial action wheel for Omarchy and Folio — batch convert, scale, optimize, normalize, OCR, LocalSend, and Wi-Fi QR share.",
   "kinds": [
     "service",
     "overlay"

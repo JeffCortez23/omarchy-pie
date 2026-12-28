@@ -14,13 +14,24 @@ Item {
   property var shell: null
   property var manifest: null
 
+  Commons.Translations {
+    id: strings
+    directory: Qt.resolvedUrl("i18n")
+  }
+
   property bool opened: false
   property int hoveredIndex: -1
-  property real wheelScale: 0.85
+  property bool pointerPressed: false
+  property real pressStartX: 0
+  property real pressStartY: 0
+  property real wheelScale: 0.96
+  property real wheelOpacity: 0.0
 
-  // File context properties
+  // Target context (supports single file, folder, or multi-file batch selection)
+  property var filePaths: []
   property string filePath: ""
   property string fileName: ""
+  property int fileCount: 1
   property string fileSize: ""
   property string fileKind: ""
   property string fileIcon: "󰈔"
@@ -31,23 +42,27 @@ Item {
   property bool inSubMenu: false
   property string subMenuTitle: ""
 
-  // Cursor & positioning
+  // Cursor & responsive scaling via Omarchy Style tokens
   property int cursorX: 960
   property int cursorY: 540
   property int monitorWidth: 1920
   property int monitorHeight: 1080
-  readonly property int wheelSize: 450
-  readonly property int outerRadius: 206
-  readonly property int innerRadius: 82
+  readonly property int wheelSize: Style.space(484)
+  readonly property int outerRadius: Style.space(212)
+  readonly property int innerRadius: Style.space(86)
+  readonly property int outerHitPad: Style.space(56)
 
-  // QR Mode state
+  // QR Share Mode state
   property bool qrMode: false
   property bool qrLoading: false
+  property bool qrIsLocal: false
   property string qrUrl: ""
   property string qrSvgPath: ""
   property string qrSubtitle: ""
+  property int qrRemainingSecs: 0
+  property bool qrCopied: false
 
-  // Theme colors inherited from Omarchy
+  // Omarchy theme surfaces (live-reactive on theme change)
   property color bgColor: Commons.Color.menu.background
   property color fgColor: Commons.Color.menu.text
   property color borderColor: Commons.Color.menu.border
@@ -62,8 +77,33 @@ Item {
   onBgColorChanged: pieCanvas.requestPaint()
   onFgColorChanged: pieCanvas.requestPaint()
   onAccentColorChanged: pieCanvas.requestPaint()
+  onBorderColorChanged: pieCanvas.requestPaint()
   onHoveredIndexChanged: pieCanvas.requestPaint()
   onSlicesChanged: pieCanvas.requestPaint()
+  onInSubMenuChanged: pieCanvas.requestPaint()
+
+  Timer {
+    id: qrCountdown
+    interval: 1000
+    repeat: true
+    running: root.opened && root.qrMode && root.qrIsLocal && !root.qrLoading && root.qrRemainingSecs > 0
+    onTriggered: {
+      if (root.qrRemainingSecs > 0) root.qrRemainingSecs -= 1
+    }
+  }
+
+  Timer {
+    id: copiedResetTimer
+    interval: 1500
+    repeat: false
+    onTriggered: root.qrCopied = false
+  }
+
+  function formatCountdown(secs) {
+    var m = Math.floor(secs / 60)
+    var s = secs % 60
+    return m + ":" + (s < 10 ? "0" : "") + s
+  }
 
   function resolveBinaryPath() {
     if (root.manifest && root.manifest.__sourceDir) {
@@ -75,22 +115,31 @@ Item {
   function open(payloadJson) {
     root.qrMode = false
     root.qrLoading = false
+    root.qrIsLocal = false
     root.qrUrl = ""
     root.qrSvgPath = ""
+    root.qrRemainingSecs = 0
+    root.qrCopied = false
     root.hoveredIndex = -1
+    root.pointerPressed = false
     root.inSubMenu = false
     root.subMenuTitle = ""
-    root.wheelScale = 0.84
+    root.wheelScale = 0.96
+    root.wheelOpacity = 0.0
 
     if (payloadJson && typeof payloadJson === "string" && payloadJson.length > 2) {
       try {
         var data = JSON.parse(payloadJson)
-        root.filePath = String(data.file_path || "")
-        root.fileName = String(data.file_name || "archivo")
+        root.filePaths = Array.isArray(data.file_paths) && data.file_paths.length > 0
+          ? data.file_paths.map(function(p) { return String(p) })
+          : (data.file_path ? [String(data.file_path)] : [])
+        root.filePath = String(data.file_path || (root.filePaths[0] || ""))
+        root.fileName = String(data.file_name || strings.t("hub.fileFallback"))
+        root.fileCount = Number(data.file_count) || root.filePaths.length || 1
         root.fileSize = String(data.file_size || "")
-        root.fileKind = String(data.file_kind || "ARCHIVO")
+        root.fileKind = String(data.file_kind || strings.t("hub.kindFallback"))
         root.fileIcon = String(data.file_icon || "󰈔")
-        root.isImage = Boolean(data.is_image)
+        root.isImage = Boolean(data.is_image) && root.fileCount === 1
         root.dimensions = String(data.dimensions || "")
         root.cursorX = Number(data.cursor_x) || 960
         root.cursorY = Number(data.cursor_y) || 540
@@ -105,8 +154,14 @@ Item {
 
     root.opened = true
     root.wheelScale = 1.0
+    root.wheelOpacity = 1.0
     pieCanvas.requestPaint()
     Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+  }
+
+  function pulseTransition() {
+    root.wheelScale = 0.97
+    Qt.callLater(function() { root.wheelScale = 1.0 })
   }
 
   function goBack() {
@@ -115,17 +170,27 @@ Item {
       root.subMenuTitle = ""
       root.slices = root.rootSlices
       root.hoveredIndex = -1
+      root.pulseTransition()
       pieCanvas.requestPaint()
       return true
     }
     return false
   }
 
+  function stopLocalShareIfNeeded() {
+    if (root.qrIsLocal) {
+      Quickshell.execDetached([root.resolveBinaryPath(), "stop-share"])
+      root.qrIsLocal = false
+    }
+  }
+
   function close() {
+    root.stopLocalShareIfNeeded()
     root.opened = false
     root.qrMode = false
     root.qrLoading = false
     root.inSubMenu = false
+    root.pointerPressed = false
   }
 
   function dismiss() {
@@ -145,9 +210,12 @@ Item {
       var info = JSON.parse(argJson)
       root.qrUrl = String(info.url || "")
       root.qrSvgPath = String(info.qrPath || "")
-      root.qrSubtitle = String(info.subtitle || "Scan QR code")
+      root.qrSubtitle = String(info.subtitle || strings.t("qr.scanDefault"))
+      root.qrRemainingSecs = Number(info.expiresSecs) || 0
+      root.qrIsLocal = Boolean(info.isLocal)
       root.qrLoading = false
       root.qrMode = true
+      root.qrCopied = false
     } catch (e) {
       console.warn("omarchy-pie: showQr parse error:", e)
     }
@@ -159,27 +227,38 @@ Item {
     var s = root.slices[index]
     if (!s || !s.id) return
 
-    // Sub-menu transition
+    // Sub-menu navigation
     if (Array.isArray(s.sub_slices) && s.sub_slices.length > 0) {
       root.subMenuTitle = String(s.label || "").replace(" ▸", "")
       root.slices = s.sub_slices
       root.inSubMenu = true
       root.hoveredIndex = -1
+      root.pulseTransition()
       pieCanvas.requestPaint()
       return
     }
 
     var binPath = root.resolveBinaryPath()
     var actionId = String(s.id)
-    var targetFile = root.filePath
+    var targets = root.filePaths.length > 0 ? root.filePaths : (root.filePath ? [root.filePath] : [])
+    if (targets.length === 0) {
+      root.dismiss()
+      return
+    }
+
+    var cmdArgs = [binPath, "exec", actionId].concat(targets)
+
     if (actionId === "share_qr" || actionId === "upload_0x0") {
       root.qrMode = true
       root.qrLoading = true
-      root.qrSubtitle = "Preparando enlace y código QR…"
-      Quickshell.execDetached([binPath, "exec", actionId, targetFile])
+      root.qrIsLocal = (actionId === "share_qr")
+      root.qrSubtitle = strings.t("qr.preparing")
+      root.qrUrl = ""
+      root.qrSvgPath = ""
+      Quickshell.execDetached(cmdArgs)
     } else {
       root.dismiss()
-      Quickshell.execDetached([binPath, "exec", actionId, targetFile])
+      Quickshell.execDetached(cmdArgs)
     }
   }
 
@@ -196,8 +275,9 @@ Item {
     var dy = my - cy
     var dist = Math.sqrt(dx * dx + dy * dy)
 
-    if (dist < root.innerRadius - 8) {
-      root.hoveredIndex = -1
+    // Inside center deadzone OR outside generous Fitts rim => clear selection
+    if (dist < root.innerRadius - Style.space(6) || dist > root.outerRadius + root.outerHitPad) {
+      if (root.hoveredIndex !== -1) root.hoveredIndex = -1
       return
     }
 
@@ -210,6 +290,15 @@ Item {
     var idx = Math.floor(angle / step) % count
     if (idx !== root.hoveredIndex) {
       root.hoveredIndex = idx
+    }
+  }
+
+  function stepHover(delta) {
+    if (root.qrMode || root.slices.length === 0) return
+    if (root.hoveredIndex < 0) {
+      root.hoveredIndex = delta > 0 ? 0 : root.slices.length - 1
+    } else {
+      root.hoveredIndex = (root.hoveredIndex + delta + root.slices.length) % root.slices.length
     }
   }
 
@@ -226,22 +315,51 @@ Item {
     Rectangle {
       anchors.fill: parent
       color: root.scrimColor
-      opacity: 0.55
+      opacity: root.opened ? 0.52 : 0.0
+      Behavior on opacity {
+        NumberAnimation { duration: Style.duration(140); easing.type: Easing.OutCubic }
+      }
     }
 
     MouseArea {
       anchors.fill: parent
       hoverEnabled: true
       acceptedButtons: Qt.LeftButton | Qt.RightButton
+
       onPositionChanged: function(mouse) {
         var localPt = mapToItem(wheelContainer, mouse.x, mouse.y)
         root.updateHoverFromPoint(localPt.x, localPt.y)
       }
-      onClicked: function(mouse) {
+
+      onWheel: function(wheel) {
+        if (root.qrMode) return
+        if (wheel.angleDelta.y > 0) root.stepHover(-1)
+        else if (wheel.angleDelta.y < 0) root.stepHover(1)
+        wheel.accepted = true
+      }
+
+      onPressed: function(mouse) {
+        if (mouse.button === Qt.LeftButton) {
+          root.pointerPressed = true
+          root.pressStartX = mouse.x
+          root.pressStartY = mouse.y
+        }
+      }
+
+      onReleased: function(mouse) {
         if (mouse.button === Qt.RightButton) {
-          if (!root.goBack()) root.dismiss()
+          if (root.qrMode) {
+            root.dismiss()
+          } else if (!root.goBack()) {
+            root.dismiss()
+          }
           return
         }
+
+        if (mouse.button !== Qt.LeftButton) return
+        var wasPressed = root.pointerPressed
+        root.pointerPressed = false
+
         if (root.qrMode) {
           var qrPt = mapToItem(qrCard, mouse.x, mouse.y)
           if (qrPt.x < 0 || qrPt.y < 0 || qrPt.x > qrCard.width || qrPt.y > qrCard.height) {
@@ -249,18 +367,23 @@ Item {
           }
           return
         }
+
+        var localPt = mapToItem(wheelContainer, mouse.x, mouse.y)
+        root.updateHoverFromPoint(localPt.x, localPt.y)
+
         if (root.hoveredIndex >= 0) {
+          // Works for both standard hover-click AND press-drag-release marking gesture
           root.triggerSlice(root.hoveredIndex)
-        } else {
-          var localPt = mapToItem(wheelContainer, mouse.x, mouse.y)
-          var dx = localPt.x - wheelContainer.width / 2
-          var dy = localPt.y - wheelContainer.height / 2
-          var dist = Math.sqrt(dx * dx + dy * dy)
-          if (dist < root.innerRadius && root.inSubMenu) {
-            root.goBack()
-          } else {
-            root.dismiss()
-          }
+          return
+        }
+
+        var dx = localPt.x - wheelContainer.width / 2
+        var dy = localPt.y - wheelContainer.height / 2
+        var dist = Math.sqrt(dx * dx + dy * dy)
+        if (dist < root.innerRadius && root.inSubMenu) {
+          root.goBack()
+        } else if (wasPressed) {
+          root.dismiss()
         }
       }
     }
@@ -273,10 +396,11 @@ Item {
       Keys.priority: Keys.BeforeItem
       Keys.onPressed: function(event) {
         if (event.key === Qt.Key_Escape) {
-          if (!root.goBack()) root.dismiss()
+          if (root.qrMode) root.dismiss()
+          else if (!root.goBack()) root.dismiss()
           event.accepted = true
         } else if (event.key === Qt.Key_Backspace) {
-          root.goBack()
+          if (!root.qrMode) root.goBack()
           event.accepted = true
         } else if (event.key === Qt.Key_Q) {
           root.dismiss()
@@ -288,15 +412,11 @@ Item {
             root.triggerSlice(idx)
           }
           event.accepted = true
-        } else if (!root.qrMode && (event.key === Qt.Key_Right || event.key === Qt.Key_Down || event.key === Qt.Key_Tab)) {
-          if (root.slices.length > 0) {
-            root.hoveredIndex = (root.hoveredIndex + 1 + root.slices.length) % root.slices.length
-          }
+        } else if (!root.qrMode && (event.key === Qt.Key_Right || event.key === Qt.Key_Down || event.key === Qt.Key_Tab || event.key === Qt.Key_J || event.key === Qt.Key_L)) {
+          root.stepHover(1)
           event.accepted = true
-        } else if (!root.qrMode && (event.key === Qt.Key_Left || event.key === Qt.Key_Up)) {
-          if (root.slices.length > 0) {
-            root.hoveredIndex = (root.hoveredIndex <= 0 ? root.slices.length - 1 : root.hoveredIndex - 1)
-          }
+        } else if (!root.qrMode && (event.key === Qt.Key_Left || event.key === Qt.Key_Up || event.key === Qt.Key_Backtab || event.key === Qt.Key_K || event.key === Qt.Key_H)) {
+          root.stepHover(-1)
           event.accepted = true
         } else if (!root.qrMode && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space)) {
           if (root.hoveredIndex >= 0) {
@@ -307,26 +427,39 @@ Item {
       }
     }
 
-    // Radial Wheel Container positioned around cursor (clamped to screen margins)
+    // Radial Wheel Container centered at cursor (clamped to active monitor)
     Item {
       id: wheelContainer
       width: root.wheelSize
       height: root.wheelSize
       visible: !root.qrMode
       scale: root.wheelScale
+      opacity: root.wheelOpacity
 
       Behavior on scale {
-        NumberAnimation { duration: 150; easing.type: Easing.OutBack }
+        NumberAnimation {
+          duration: Style.duration(160)
+          easing.type: Easing.Bezier
+          easing.bezierCurve: Style.easeOut
+        }
+      }
+      Behavior on opacity {
+        NumberAnimation {
+          duration: Style.duration(140)
+          easing.type: Easing.OutCubic
+        }
       }
 
-      readonly property int margin: 24
+      readonly property int margin: Style.space(24)
+      readonly property int bottomReserve: Style.space(48)
       x: Math.max(margin, Math.min(panel.width - width - margin, root.cursorX - width / 2))
-      y: Math.max(margin, Math.min(panel.height - height - margin, root.cursorY - height / 2))
+      y: Math.max(margin, Math.min(panel.height - height - bottomReserve, root.cursorY - height / 2))
 
       Canvas {
         id: pieCanvas
         anchors.fill: parent
         antialiasing: true
+        renderStrategy: Canvas.Threaded
 
         onPaint: {
           var ctx = getContext("2d")
@@ -338,13 +471,13 @@ Item {
           var cx = width / 2
           var cy = height / 2
           var step = (Math.PI * 2) / count
-          var gapAngle = 0.042
+          var gapAngle = count > 6 ? 0.036 : 0.044
 
-          // Outer subtle ambient ring
+          // Subtle ambient outer ring
           ctx.beginPath()
-          ctx.arc(cx, cy, root.outerRadius + 10, 0, Math.PI * 2)
-          ctx.strokeStyle = Qt.rgba(root.borderColor.r, root.borderColor.g, root.borderColor.b, 0.16)
-          ctx.lineWidth = 1.5
+          ctx.arc(cx, cy, root.outerRadius + Style.space(9), 0, Math.PI * 2)
+          ctx.strokeStyle = Qt.rgba(root.borderColor.r, root.borderColor.g, root.borderColor.b, 0.14)
+          ctx.lineWidth = 1.25
           ctx.stroke()
 
           for (var i = 0; i < count; i++) {
@@ -353,8 +486,8 @@ Item {
             var startAng = centerAng - (step / 2) + (gapAngle / 2)
             var endAng = centerAng + (step / 2) - (gapAngle / 2)
 
-            var rIn = isHovered ? root.innerRadius - 3 : root.innerRadius
-            var rOut = isHovered ? root.outerRadius + 9 : root.outerRadius
+            var rIn = isHovered ? root.innerRadius - Style.space(3) : root.innerRadius
+            var rOut = isHovered ? root.outerRadius + Style.space(8) : root.outerRadius
 
             ctx.beginPath()
             ctx.arc(cx, cy, rOut, startAng, endAng, false)
@@ -364,20 +497,40 @@ Item {
             if (isHovered) {
               ctx.fillStyle = Qt.rgba(root.accentColor.r, root.accentColor.g, root.accentColor.b, 0.24)
               ctx.strokeStyle = Qt.rgba(root.accentColor.r, root.accentColor.g, root.accentColor.b, 0.95)
-              ctx.lineWidth = 2.4
+              ctx.lineWidth = 2.2
             } else {
-              ctx.fillStyle = Qt.rgba(root.bgColor.r, root.bgColor.g, root.bgColor.b, 0.92)
-              ctx.strokeStyle = Qt.rgba(root.borderColor.r, root.borderColor.g, root.borderColor.b, 0.35)
-              ctx.lineWidth = 1.4
+              ctx.fillStyle = Qt.rgba(root.bgColor.r, root.bgColor.g, root.bgColor.b, 0.93)
+              ctx.strokeStyle = Qt.rgba(root.borderColor.r, root.borderColor.g, root.borderColor.b, 0.34)
+              ctx.lineWidth = 1.25
             }
 
             ctx.fill()
+            ctx.stroke()
+
+            // Crisp outer rim accent indicator on active slice
+            if (isHovered) {
+              ctx.beginPath()
+              ctx.arc(cx, cy, rOut + Style.space(4), startAng + 0.05, endAng - 0.05, false)
+              ctx.strokeStyle = Qt.rgba(root.accentColor.r, root.accentColor.g, root.accentColor.b, 0.72)
+              ctx.lineWidth = 2.5
+              ctx.stroke()
+            }
+          }
+
+          // Directional indicator wedge on hub rim pointing at active slice
+          if (root.hoveredIndex >= 0 && root.hoveredIndex < count) {
+            var activeAng = (-Math.PI / 2) + root.hoveredIndex * step
+            var arcSpan = 0.24
+            ctx.beginPath()
+            ctx.arc(cx, cy, root.innerRadius - Style.space(7), activeAng - arcSpan, activeAng + arcSpan, false)
+            ctx.strokeStyle = root.accentColor
+            ctx.lineWidth = 3.0
             ctx.stroke()
           }
         }
       }
 
-      // Slice Icons + Labels positioned at radial midpoints
+      // Slice Icons + Labels + Hotkey Badges
       Repeater {
         model: root.slices.length
 
@@ -386,54 +539,59 @@ Item {
           readonly property var sliceData: root.slices[index] || ({})
           readonly property bool isHovered: index === root.hoveredIndex
           readonly property real angle: root.sliceCenterAngleRad(index, root.slices.length)
-          readonly property real midRadius: (root.innerRadius + root.outerRadius) / 2 + (isHovered ? 4 : 0)
+          readonly property real midRadius: (root.innerRadius + root.outerRadius) / 2 + (isHovered ? Style.space(4) : 0)
 
-          width: 105
-          height: 68
+          width: Style.space(112)
+          height: Style.space(70)
           x: (wheelContainer.width / 2) + Math.cos(angle) * midRadius - width / 2
           y: (wheelContainer.height / 2) + Math.sin(angle) * midRadius - height / 2
 
-          Behavior on x { NumberAnimation { duration: 90; easing.type: Easing.OutCubic } }
-          Behavior on y { NumberAnimation { duration: 90; easing.type: Easing.OutCubic } }
+          Behavior on x { NumberAnimation { duration: Style.duration(90); easing.type: Easing.OutCubic } }
+          Behavior on y { NumberAnimation { duration: Style.duration(90); easing.type: Easing.OutCubic } }
 
           Column {
             anchors.centerIn: parent
-            spacing: 3
+            spacing: Style.space(3)
 
             Text {
               anchors.horizontalCenter: parent.horizontalCenter
-              text: sliceData.icon || "󰒓"
+              textFormat: Text.PlainText
+              text: String(sliceData.icon || "󰒓")
               font.family: root.fontFamily
-              font.pixelSize: isHovered ? 26 : 22
+              font.pixelSize: isHovered ? Style.font.display : Style.space(21)
               color: isHovered ? root.accentColor : root.fgColor
               horizontalAlignment: Text.AlignHCenter
             }
 
             Text {
               anchors.horizontalCenter: parent.horizontalCenter
+              width: Style.space(106)
               textFormat: Text.PlainText
-              text: sliceData.label || ""
+              text: String(sliceData.label || "")
               font.family: root.fontFamily
-              font.pixelSize: 12
+              font.pixelSize: Style.font.body
               font.bold: isHovered
-              color: isHovered ? root.fgColor : Qt.rgba(root.fgColor.r, root.fgColor.g, root.fgColor.b, 0.85)
+              color: isHovered ? root.fgColor : Qt.rgba(root.fgColor.r, root.fgColor.g, root.fgColor.b, 0.88)
+              elide: Text.ElideRight
               horizontalAlignment: Text.AlignHCenter
             }
 
             Rectangle {
               anchors.horizontalCenter: parent.horizontalCenter
-              width: 18
-              height: 15
-              radius: 4
+              width: Style.space(18)
+              height: Style.space(15)
+              radius: Style.space(4)
               color: isHovered
-                ? Qt.rgba(root.accentColor.r, root.accentColor.g, root.accentColor.b, 0.3)
+                ? Qt.rgba(root.accentColor.r, root.accentColor.g, root.accentColor.b, 0.34)
                 : Qt.rgba(root.fgColor.r, root.fgColor.g, root.fgColor.b, 0.08)
 
               Text {
                 anchors.centerIn: parent
+                textFormat: Text.PlainText
                 text: String(index + 1)
                 font.family: root.fontFamily
-                font.pixelSize: 9
+                font.pixelSize: Style.font.caption - 1
+                font.bold: isHovered
                 color: isHovered ? root.fgColor : root.mutedColor
               }
             }
@@ -441,14 +599,14 @@ Item {
         }
       }
 
-      // Center Hub (File Info + Hovered Action Description + Submenu Back Button)
+      // Center Hub: Live Image Thumbnail / Batch Badge / Hovered Action Details / Submenu Back
       Rectangle {
         id: centerHub
-        width: (root.innerRadius - 8) * 2
-        height: (root.innerRadius - 8) * 2
+        width: (root.innerRadius - Style.space(9)) * 2
+        height: (root.innerRadius - Style.space(9)) * 2
         radius: width / 2
         anchors.centerIn: parent
-        color: Qt.rgba(root.bgColor.r, root.bgColor.g, root.bgColor.b, 0.96)
+        color: Qt.rgba(root.bgColor.r, root.bgColor.g, root.bgColor.b, 0.97)
         border.width: 2
         border.color: root.hoveredIndex >= 0 || root.inSubMenu
           ? root.accentColor
@@ -456,16 +614,41 @@ Item {
 
         Column {
           anchors.centerIn: parent
-          width: parent.width - 22
-          spacing: 4
+          width: parent.width - Style.space(24)
+          spacing: Style.space(4)
+
+          // Crisp live image thumbnail when idle on a single image target
+          Rectangle {
+            anchors.horizontalCenter: parent.horizontalCenter
+            visible: root.isImage && root.filePath !== "" && root.hoveredIndex < 0 && !root.inSubMenu
+            width: Style.space(52)
+            height: Style.space(36)
+            radius: Style.space(6)
+            color: Qt.rgba(root.bgColor.r, root.bgColor.g, root.bgColor.b, 1.0)
+            border.width: 1
+            border.color: Qt.rgba(root.accentColor.r, root.accentColor.g, root.accentColor.b, 0.65)
+            clip: true
+
+            Image {
+              anchors.fill: parent
+              anchors.margins: 1
+              source: (root.isImage && root.filePath) ? ("file://" + root.filePath) : ""
+              fillMode: Image.PreserveAspectCrop
+              asynchronous: true
+              cache: false
+              sourceSize: Qt.size(140, 100)
+            }
+          }
 
           Text {
             anchors.horizontalCenter: parent.horizontalCenter
+            visible: !(root.isImage && root.filePath !== "" && root.hoveredIndex < 0 && !root.inSubMenu)
+            textFormat: Text.PlainText
             text: root.hoveredIndex >= 0 && root.slices[root.hoveredIndex]
-              ? root.slices[root.hoveredIndex].icon
+              ? String(root.slices[root.hoveredIndex].icon || "󰒓")
               : (root.inSubMenu ? "󰁍" : root.fileIcon)
             font.family: root.fontFamily
-            font.pixelSize: 26
+            font.pixelSize: Style.font.display
             color: root.accentColor
             horizontalAlignment: Text.AlignHCenter
           }
@@ -474,10 +657,10 @@ Item {
             width: parent.width
             textFormat: Text.PlainText
             text: root.hoveredIndex >= 0 && root.slices[root.hoveredIndex]
-              ? root.slices[root.hoveredIndex].label
+              ? String(root.slices[root.hoveredIndex].label || "")
               : (root.inSubMenu ? root.subMenuTitle : root.fileName)
             font.family: root.fontFamily
-            font.pixelSize: 12
+            font.pixelSize: Style.font.body
             font.bold: true
             color: root.fgColor
             elide: Text.ElideMiddle
@@ -488,13 +671,15 @@ Item {
             width: parent.width
             textFormat: Text.PlainText
             text: root.hoveredIndex >= 0 && root.slices[root.hoveredIndex]
-              ? root.slices[root.hoveredIndex].subtitle
+              ? String(root.slices[root.hoveredIndex].subtitle || "")
               : (root.inSubMenu
-                  ? "Click here or Esc to go back"
-                  : (root.dimensions ? (root.dimensions + " • " + root.fileSize) : (root.fileKind + " • " + root.fileSize)))
+                  ? strings.t("hub.backHint")
+                  : (root.dimensions
+                      ? (root.dimensions + " • " + root.fileSize)
+                      : (root.fileKind + " • " + root.fileSize)))
             font.family: root.fontFamily
-            font.pixelSize: 10
-            color: root.mutedColor
+            font.pixelSize: Style.font.caption
+            color: root.hoveredIndex >= 0 ? Qt.rgba(root.fgColor.r, root.fgColor.g, root.fgColor.b, 0.85) : root.mutedColor
             wrapMode: Text.WordWrap
             maximumLineCount: 2
             elide: Text.ElideRight
@@ -504,13 +689,42 @@ Item {
       }
     }
 
+    // Keyboard & gesture hint pill clamped cleanly inside the screen below (or above) the wheel
+    Rectangle {
+      id: hintPill
+      visible: !root.qrMode
+      height: Style.space(26)
+      width: Math.min(panel.width - Style.space(32), hintLabel.implicitWidth + Style.space(24))
+      radius: height / 2
+      x: Math.max(Style.space(16), Math.min(panel.width - width - Style.space(16), wheelContainer.x + (wheelContainer.width - width) / 2))
+      y: Math.min(panel.height - height - Style.space(14), wheelContainer.y + wheelContainer.height + Style.space(8))
+      color: Qt.rgba(root.bgColor.r, root.bgColor.g, root.bgColor.b, 0.90)
+      border.width: 1
+      border.color: Qt.rgba(root.borderColor.r, root.borderColor.g, root.borderColor.b, 0.30)
+      opacity: root.wheelOpacity
+
+      Behavior on opacity {
+        NumberAnimation { duration: Style.duration(140); easing.type: Easing.OutCubic }
+      }
+
+      Text {
+        id: hintLabel
+        anchors.centerIn: parent
+        textFormat: Text.PlainText
+        text: root.inSubMenu ? strings.t("hint.submenu") : strings.t("hint.bar")
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        color: root.mutedColor
+      }
+    }
+
     // QR Code / Instant Share Card
     Rectangle {
       id: qrCard
       visible: root.qrMode
-      width: 310
-      height: 360
-      radius: Math.max(12, Style.cornerRadius)
+      width: Style.space(336)
+      height: Style.space(410)
+      radius: Math.max(Style.space(12), Style.cornerRadius)
       anchors.centerIn: parent
       color: Qt.rgba(root.bgColor.r, root.bgColor.g, root.bgColor.b, 0.97)
       border.width: 2
@@ -518,15 +732,15 @@ Item {
 
       Column {
         anchors.fill: parent
-        anchors.margins: 20
-        spacing: 12
+        anchors.margins: Style.space(20)
+        spacing: Style.space(10)
 
         Text {
           width: parent.width
           textFormat: Text.PlainText
           text: root.fileName
           font.family: root.fontFamily
-          font.pixelSize: 14
+          font.pixelSize: Style.font.title
           font.bold: true
           color: root.fgColor
           elide: Text.ElideMiddle
@@ -534,15 +748,15 @@ Item {
         }
 
         Rectangle {
-          width: 210
-          height: 210
-          radius: 10
+          width: Style.space(212)
+          height: Style.space(212)
+          radius: Style.space(10)
           anchors.horizontalCenter: parent.horizontalCenter
           color: "#ffffff"
 
           Image {
             anchors.fill: parent
-            anchors.margins: 10
+            anchors.margins: Style.space(10)
             visible: !root.qrLoading && root.qrSvgPath !== ""
             source: root.qrSvgPath ? ("file://" + root.qrSvgPath) : ""
             fillMode: Image.PreserveAspectFit
@@ -552,9 +766,10 @@ Item {
           Text {
             anchors.centerIn: parent
             visible: root.qrLoading
-            text: "󰐲\nGenerating QR…"
+            textFormat: Text.PlainText
+            text: "󰐲\n" + strings.t("qr.generating")
             font.family: root.fontFamily
-            font.pixelSize: 14
+            font.pixelSize: Style.font.title
             color: "#111318"
             horizontalAlignment: Text.AlignHCenter
           }
@@ -565,7 +780,7 @@ Item {
           textFormat: Text.PlainText
           text: root.qrSubtitle
           font.family: root.fontFamily
-          font.pixelSize: 11
+          font.pixelSize: Style.font.bodySmall
           color: root.accentColor
           horizontalAlignment: Text.AlignHCenter
           elide: Text.ElideRight
@@ -574,35 +789,82 @@ Item {
         Text {
           width: parent.width
           textFormat: Text.PlainText
-          text: root.qrUrl || "Listening for connections…"
+          text: root.qrUrl || strings.t("qr.listening")
           font.family: root.fontFamily
-          font.pixelSize: 10
+          font.pixelSize: Style.font.caption
           color: root.mutedColor
           horizontalAlignment: Text.AlignHCenter
           elide: Text.ElideMiddle
         }
 
-        Rectangle {
-          width: 120
-          height: 28
-          radius: 6
-          anchors.horizontalCenter: parent.horizontalCenter
-          color: Qt.rgba(root.accentColor.r, root.accentColor.g, root.accentColor.b, 0.18)
-          border.width: 1
-          border.color: root.accentColor
+        Text {
+          width: parent.width
+          visible: root.qrIsLocal && !root.qrLoading
+          textFormat: Text.PlainText
+          text: root.qrRemainingSecs > 0
+            ? strings.t("qr.expiresIn").arg(root.formatCountdown(root.qrRemainingSecs))
+            : strings.t("qr.expired")
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          color: root.qrRemainingSecs > 60 ? root.mutedColor : root.urgentColor
+          horizontalAlignment: Text.AlignHCenter
+        }
 
-          Text {
-            anchors.centerIn: parent
-            text: "Close (Esc)"
-            font.family: root.fontFamily
-            font.pixelSize: 11
-            color: root.fgColor
+        Row {
+          anchors.horizontalCenter: parent.horizontalCenter
+          spacing: Style.space(10)
+
+          Rectangle {
+            visible: root.qrUrl !== ""
+            width: Style.space(116)
+            height: Style.space(30)
+            radius: Style.space(6)
+            color: Qt.rgba(root.fgColor.r, root.fgColor.g, root.fgColor.b, 0.10)
+            border.width: 1
+            border.color: Qt.rgba(root.borderColor.r, root.borderColor.g, root.borderColor.b, 0.45)
+
+            Text {
+              anchors.centerIn: parent
+              textFormat: Text.PlainText
+              text: root.qrCopied ? strings.t("qr.copied") : strings.t("qr.copyUrl")
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+              color: root.qrCopied ? root.accentColor : root.fgColor
+            }
+
+            MouseArea {
+              anchors.fill: parent
+              cursorShape: Qt.PointingHandCursor
+              onClicked: {
+                Quickshell.execDetached(["wl-copy", "--", root.qrUrl])
+                root.qrCopied = true
+                copiedResetTimer.restart()
+              }
+            }
           }
 
-          MouseArea {
-            anchors.fill: parent
-            cursorShape: Qt.PointingHandCursor
-            onClicked: root.dismiss()
+          Rectangle {
+            width: Style.space(146)
+            height: Style.space(30)
+            radius: Style.space(6)
+            color: Qt.rgba(root.accentColor.r, root.accentColor.g, root.accentColor.b, 0.18)
+            border.width: 1
+            border.color: root.accentColor
+
+            Text {
+              anchors.centerIn: parent
+              textFormat: Text.PlainText
+              text: root.qrIsLocal ? strings.t("qr.stopClose") : strings.t("qr.close")
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+              color: root.fgColor
+            }
+
+            MouseArea {
+              anchors.fill: parent
+              cursorShape: Qt.PointingHandCursor
+              onClicked: root.dismiss()
+            }
           }
         }
       }
