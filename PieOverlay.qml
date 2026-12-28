@@ -105,6 +105,27 @@ Item {
     return m + ":" + (s < 10 ? "0" : "") + s
   }
 
+  function toSafeLocalFileUrl(pathStr) {
+    var p = String(pathStr || "")
+    if (p.length === 0 || p.charAt(0) !== "/" || p.indexOf("..") !== -1)
+      return ""
+    return "file://" + encodeURI(p).replace(/#/g, "%23").replace(/\?/g, "%3F")
+  }
+
+  function isSafeQrSvgPath(pathStr) {
+    var p = String(pathStr || "")
+    if (p.length === 0 || p.charAt(0) !== "/" || p.indexOf("..") !== -1)
+      return false
+    if (p.slice(-4).toLowerCase() !== ".svg")
+      return false
+    return p.indexOf("/omarchy-pie") !== -1
+  }
+
+  function boundedText(value, maxLen) {
+    var s = String(value || "")
+    return s.length > maxLen ? s.slice(0, maxLen) : s
+  }
+
   function resolveBinaryPath() {
     if (root.manifest && root.manifest.__sourceDir) {
       return String(root.manifest.__sourceDir).replace(/\/$/, "") + "/bin/omarchy-pie"
@@ -131,21 +152,21 @@ Item {
       try {
         var data = JSON.parse(payloadJson)
         root.filePaths = Array.isArray(data.file_paths) && data.file_paths.length > 0
-          ? data.file_paths.map(function(p) { return String(p) })
+          ? data.file_paths.slice(0, 500).map(function(p) { return String(p) })
           : (data.file_path ? [String(data.file_path)] : [])
         root.filePath = String(data.file_path || (root.filePaths[0] || ""))
-        root.fileName = String(data.file_name || strings.t("hub.fileFallback"))
-        root.fileCount = Number(data.file_count) || root.filePaths.length || 1
-        root.fileSize = String(data.file_size || "")
-        root.fileKind = String(data.file_kind || strings.t("hub.kindFallback"))
-        root.fileIcon = String(data.file_icon || "󰈔")
+        root.fileName = root.boundedText(data.file_name || strings.t("hub.fileFallback"), 256)
+        root.fileCount = Math.min(500, Math.max(1, Number(data.file_count) || root.filePaths.length || 1))
+        root.fileSize = root.boundedText(data.file_size || "", 64)
+        root.fileKind = root.boundedText(data.file_kind || strings.t("hub.kindFallback"), 64)
+        root.fileIcon = root.boundedText(data.file_icon || "󰈔", 16)
         root.isImage = Boolean(data.is_image) && root.fileCount === 1
-        root.dimensions = String(data.dimensions || "")
+        root.dimensions = root.boundedText(data.dimensions || "", 64)
         root.cursorX = Number(data.cursor_x) || 960
         root.cursorY = Number(data.cursor_y) || 540
         root.monitorWidth = Number(data.monitor_width) || 1920
         root.monitorHeight = Number(data.monitor_height) || 1080
-        root.rootSlices = Array.isArray(data.slices) ? data.slices : []
+        root.rootSlices = Array.isArray(data.slices) ? data.slices.slice(0, 12) : []
         root.slices = root.rootSlices
       } catch (e) {
         console.warn("omarchy-pie: failed to parse payload:", e)
@@ -208,10 +229,13 @@ Item {
   function showQr(argJson) {
     try {
       var info = JSON.parse(argJson)
-      root.qrUrl = String(info.url || "")
-      root.qrSvgPath = String(info.qrPath || "")
-      root.qrSubtitle = String(info.subtitle || strings.t("qr.scanDefault"))
-      root.qrRemainingSecs = Number(info.expiresSecs) || 0
+      var rawUrl = root.boundedText(info.url || "", 512)
+      var validUrl = (rawUrl.indexOf("http://") === 0 || rawUrl.indexOf("https://") === 0) ? rawUrl : ""
+      var rawQrPath = String(info.qrPath || "")
+      root.qrUrl = validUrl
+      root.qrSvgPath = root.isSafeQrSvgPath(rawQrPath) ? rawQrPath : ""
+      root.qrSubtitle = root.boundedText(info.subtitle || strings.t("qr.scanDefault"), 160)
+      root.qrRemainingSecs = Math.min(3600, Math.max(0, Number(info.expiresSecs) || 0))
       root.qrIsLocal = Boolean(info.isLocal)
       root.qrLoading = false
       root.qrMode = true
@@ -632,7 +656,7 @@ Item {
             Image {
               anchors.fill: parent
               anchors.margins: 1
-              source: (root.isImage && root.filePath) ? ("file://" + root.filePath) : ""
+              source: root.isImage ? root.toSafeLocalFileUrl(root.filePath) : ""
               fillMode: Image.PreserveAspectCrop
               asynchronous: true
               cache: false
@@ -758,7 +782,7 @@ Item {
             anchors.fill: parent
             anchors.margins: Style.space(10)
             visible: !root.qrLoading && root.qrSvgPath !== ""
-            source: root.qrSvgPath ? ("file://" + root.qrSvgPath) : ""
+            source: root.isSafeQrSvgPath(root.qrSvgPath) ? root.toSafeLocalFileUrl(root.qrSvgPath) : ""
             fillMode: Image.PreserveAspectFit
             cache: false
           }

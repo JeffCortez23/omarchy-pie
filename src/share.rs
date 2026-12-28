@@ -151,7 +151,7 @@ fn prepare_share_target(inputs: &[PathBuf], runtime_dir: &Path) -> Result<(PathB
     let status = if all_same_parent {
         let mut cmd = Command::new("zip");
         cmd.current_dir(base_parent)
-            .args(["-r", "-q", staged_zip.to_str().unwrap_or("")]);
+            .args(["-r", "-q", staged_zip.to_str().unwrap_or(""), "--"]);
         for p in inputs {
             if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
                 cmd.arg(name);
@@ -160,7 +160,7 @@ fn prepare_share_target(inputs: &[PathBuf], runtime_dir: &Path) -> Result<(PathB
         cmd.status().map_err(|e| e.to_string())?
     } else {
         let mut cmd = Command::new("zip");
-        cmd.args(["-r", "-q", "-j", staged_zip.to_str().unwrap_or("")]);
+        cmd.args(["-r", "-q", "-j", staged_zip.to_str().unwrap_or(""), "--"]);
         for p in inputs {
             cmd.arg(p);
         }
@@ -172,6 +172,10 @@ fn prepare_share_target(inputs: &[PathBuf], runtime_dir: &Path) -> Result<(PathB
         return Err("Failed to package selection into ZIP for sharing".to_string());
     }
 
+    // Explicitly tighten temporary archive to owner-only 0600
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(&staged_zip, fs::Permissions::from_mode(0o600));
+
     Ok((staged_zip, true))
 }
 
@@ -179,6 +183,10 @@ pub fn upload_to_0x0(inputs: &[PathBuf]) -> Result<(), String> {
     let runtime_dir = secure_tmp::get_secure_runtime_dir()?;
     let (target_path, is_temp) = prepare_share_target(inputs, &runtime_dir)?;
 
+    let escaped_path = target_path
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
     let res = Command::new("curl")
         .args([
             "-sS",
@@ -187,7 +195,7 @@ pub fn upload_to_0x0(inputs: &[PathBuf]) -> Result<(), String> {
             "-A",
             "omarchy-pie/2.0",
             "-F",
-            &format!("file=@{}", target_path.to_string_lossy()),
+            &format!("file=@\"{}\"", escaped_path),
             "https://0x0.st",
         ])
         .output()

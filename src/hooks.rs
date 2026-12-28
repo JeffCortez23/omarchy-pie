@@ -1,47 +1,34 @@
+use crate::secure_tmp;
 use std::env;
-use std::fs::{self, DirBuilder, OpenOptions, Permissions};
-use std::io::Write;
-use std::os::unix::fs::{symlink, DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::fs;
+use std::os::unix::fs::{symlink, MetadataExt};
 use std::path::{Path, PathBuf};
 
-fn ensure_private_dir(path: &Path) -> Result<(), String> {
+/// Verifies or creates a single directory component safely without traversing symlinks,
+/// enforcing ownership by `expected_uid` and mode `0700`.
+fn ensure_owned_dir_step(path: &Path, expected_uid: u32, tighten_0700: bool) -> Result<(), String> {
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
-            return Err(format!("Refusing to traverse symlink {:?}", path));
+            return Err(format!("Security violation: {:?} is a symlink", path));
         }
         if !meta.is_dir() {
-            return Err(format!("{:?} exists and is not a directory", path));
+            return Err(format!("Security violation: {:?} is not a directory", path));
         }
-        let _ = fs::set_permissions(path, Permissions::from_mode(0o700));
+        if meta.uid() != expected_uid {
+            return Err(format!(
+                "Security violation: {:?} owned by UID {} (expected {})",
+                path,
+                meta.uid(),
+                expected_uid
+            ));
+        }
+        if tighten_0700 {
+            secure_tmp::ensure_secure_dir(path, expected_uid)?;
+        }
         return Ok(());
     }
-    let mut builder = DirBuilder::new();
-    builder.mode(0o700);
-    builder.recursive(true);
-    builder
-        .create(path)
-        .map_err(|e| format!("Failed to create directory {:?}: {}", path, e))?;
-    let _ = fs::set_permissions(path, Permissions::from_mode(0o700));
-    Ok(())
-}
 
-fn write_trusted_file(path: &Path, mode: u32, content: &[u8]) -> Result<(), String> {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            let _ = fs::remove_file(path);
-        }
-    }
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(mode)
-        .open(path)
-        .map_err(|e| format!("Failed to write {:?}: {}", path, e))?;
-    f.write_all(content)
-        .map_err(|e| format!("Failed to write content to {:?}: {}", path, e))?;
-    let _ = fs::set_permissions(path, Permissions::from_mode(mode));
-    Ok(())
+    secure_tmp::ensure_secure_dir(path, expected_uid)
 }
 
 /// Installs:
@@ -51,10 +38,13 @@ fn write_trusted_file(path: &Path, mode: u32, content: &[u8]) -> Result<(), Stri
 pub fn install_hooks(plugin_dir: Option<&Path>) -> Result<(), String> {
     let home = env::var("HOME").map_err(|_| "HOME environment variable not set".to_string())?;
     let home_path = PathBuf::from(&home);
+    let uid = unsafe { libc::getuid() };
 
     // 1. Symlink ~/.local/bin/omarchy-pie if plugin_dir has bin/omarchy-pie
-    let local_bin_dir = home_path.join(".local/bin");
-    fs::create_dir_all(&local_bin_dir).map_err(|e| e.to_string())?;
+    let local_dir = home_path.join(".local");
+    ensure_owned_dir_step(&local_dir, uid, false)?;
+    let local_bin_dir = local_dir.join("bin");
+    ensure_owned_dir_step(&local_bin_dir, uid, false)?;
     let bin_link = local_bin_dir.join("omarchy-pie");
 
     if let Some(dir) = plugin_dir {
@@ -77,15 +67,17 @@ pub fn install_hooks(plugin_dir: Option<&Path>) -> Result<(), String> {
         .ok()
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| home_path.join(".local/share"));
+        .unwrap_or_else(|| local_dir.join("share"));
 
-    let folio_plugins_root = data_home.join("folio/plugins");
+    ensure_owned_dir_step(&data_home, uid, false)?;
+    let folio_root = data_home.join("folio");
+    ensure_owned_dir_step(&folio_root, uid, false)?;
+    let folio_plugins_root = folio_root.join("plugins");
+    ensure_owned_dir_step(&folio_plugins_root, uid, true)?;
     let folio_plugin_dir = folio_plugins_root.join("omarchy-pie");
+    ensure_owned_dir_step(&folio_plugin_dir, uid, true)?;
     let folio_i18n_dir = folio_plugin_dir.join("i18n");
-
-    // Folio requires the plugin folder and its manifest to be owner-owned and not group/other writable.
-    ensure_private_dir(&folio_plugin_dir)?;
-    ensure_private_dir(&folio_i18n_dir)?;
+    ensure_owned_dir_step(&folio_i18n_dir, uid, true)?;
 
     let folio_manifest = r#"{
   "folio": 1,
@@ -101,27 +93,17 @@ pub fn install_hooks(plugin_dir: Option<&Path>) -> Result<(), String> {
 }
 "#;
 
-    let en_json = r#"{
-  "Omarchy Pie…": "Omarchy Pie…"
-}
-"#;
-    let es_json = r#"{
-  "Omarchy Pie…": "Omarchy Pie…"
-}
-"#;
+    let en_json = "{\n  \"Omarchy Pie…\": \"Omarchy Pie…\"\n}\n";
+    let es_json = "{\n  \"Omarchy Pie…\": \"Omarchy Pie…\"\n}\n";
 
-    write_trusted_file(
-        &folio_plugin_dir.join("manifest.json"),
-        0o600,
+    secure_tmp::write_atomic_private_file(
+        &folio_plugin_dir,
+        "manifest.json",
         folio_manifest.as_bytes(),
     )?;
-    write_trusted_file(&folio_i18n_dir.join("en.json"), 0o600, en_json.as_bytes())?;
-    write_trusted_file(&folio_i18n_dir.join("es.json"), 0o600, es_json.as_bytes())?;
-    write_trusted_file(
-        &folio_i18n_dir.join("es-MX.json"),
-        0o600,
-        es_json.as_bytes(),
-    )?;
+    secure_tmp::write_atomic_private_file(&folio_i18n_dir, "en.json", en_json.as_bytes())?;
+    secure_tmp::write_atomic_private_file(&folio_i18n_dir, "es.json", es_json.as_bytes())?;
+    secure_tmp::write_atomic_private_file(&folio_i18n_dir, "es-MX.json", es_json.as_bytes())?;
 
     Ok(())
 }

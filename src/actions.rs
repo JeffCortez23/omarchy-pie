@@ -67,20 +67,38 @@ fn unique_output_path(base_dir: &Path, stem: &str, ext: &str) -> PathBuf {
     base_dir.join(format!("{}_{}.{}", stem, secure_tmp::random_hex(4), ext))
 }
 
-pub fn execute_action(action_id: &str, inputs: &[PathBuf]) -> Result<(), String> {
-    if inputs.is_empty() {
+fn write_new_file(path: &Path, content: &[u8]) -> Result<(), String> {
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| format!("Failed to create {:?}: {}", path, e))?;
+    f.write_all(content)
+        .map_err(|e| format!("Failed to write {:?}: {}", path, e))?;
+    f.flush()
+        .map_err(|e| format!("Failed to flush {:?}: {}", path, e))?;
+    Ok(())
+}
+
+pub fn execute_action(action_id: &str, raw_inputs: &[PathBuf]) -> Result<(), String> {
+    if raw_inputs.is_empty() {
         let msg = "No target files provided".to_string();
         notify::error("Omarchy Pie", &msg, None);
         return Err(msg);
     }
 
-    for p in inputs {
+    let mut inputs = Vec::with_capacity(raw_inputs.len());
+    for p in raw_inputs {
         if !p.exists() {
             let msg = format!("File does not exist: {}", p.display());
             notify::error("Omarchy Pie", &msg, None);
             return Err(msg);
         }
+        // Canonicalize so every path is absolute (starts with `/`, never `-`)
+        let canon = fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+        inputs.push(canon);
     }
+    let inputs = inputs.as_slice();
 
     // Actions that natively accept the whole batch at once
     match action_id {
@@ -1069,7 +1087,7 @@ fn convert_csv_to_json(input: &Path, parent: &Path, stem: &str) -> Result<(), St
 
     let json_text = serde_json::to_string_pretty(&rows)
         .map_err(|e| format!("Error serializing JSON: {}", e))?;
-    fs::write(&output, json_text).map_err(|e| e.to_string())?;
+    write_new_file(&output, json_text.as_bytes())?;
     wl_copy(&output.to_string_lossy());
     notify::done_file(
         "CSV converted to JSON",
@@ -1132,7 +1150,7 @@ fn format_json_file(
 
     let suffix = if pretty { "pretty" } else { "min" };
     let output = unique_output_path(parent, &format!("{}_{}", stem, suffix), "json");
-    fs::write(&output, &formatted).map_err(|e| e.to_string())?;
+    write_new_file(&output, formatted.as_bytes())?;
     wl_copy(&formatted);
     notify::done_file(
         if pretty { "JSON formatted" } else { "JSON minified" },
@@ -1182,7 +1200,7 @@ fn convert_md_to_html(input: &Path, parent: &Path, stem: &str) -> Result<(), Str
         body
     );
 
-    fs::write(&output, html).map_err(|e| e.to_string())?;
+    write_new_file(&output, html.as_bytes())?;
     wl_copy(&output.to_string_lossy());
     notify::done_file(
         "Markdown exported to HTML",
@@ -1390,7 +1408,7 @@ fn compute_sha256_batch(inputs: &[PathBuf]) -> Result<(), String> {
 fn compute_sha256_or_dir_size(input: &Path) -> Result<(), String> {
     if input.is_dir() {
         let output = Command::new("du")
-            .args(["-sh", input.to_str().unwrap_or(".")])
+            .args(["-sh", "--", input.to_str().unwrap_or(".")])
             .output()
             .map_err(|e| e.to_string())?;
         let info = String::from_utf8_lossy(&output.stdout)
@@ -1762,7 +1780,7 @@ fn create_zip_single(input: &Path, parent: &Path, stem: &str) -> Result<(), Stri
 
     let res = Command::new("zip")
         .current_dir(parent)
-        .args(["-r", "-q", output.to_str().unwrap_or(""), file_name])
+        .args(["-r", "-q", output.to_str().unwrap_or(""), "--", file_name])
         .output()
         .map_err(|e| e.to_string())?;
 
@@ -1796,14 +1814,14 @@ fn create_zip_batch(inputs: &[PathBuf]) -> Result<(), String> {
     let mut cmd = Command::new("zip");
     if all_same_parent {
         cmd.current_dir(parent)
-            .args(["-r", "-q", output.to_str().unwrap_or("")]);
+            .args(["-r", "-q", output.to_str().unwrap_or(""), "--"]);
         for p in inputs {
             if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
                 cmd.arg(name);
             }
         }
     } else {
-        cmd.args(["-r", "-q", "-j", output.to_str().unwrap_or("")]);
+        cmd.args(["-r", "-q", "-j", output.to_str().unwrap_or(""), "--"]);
         for p in inputs {
             cmd.arg(p);
         }
@@ -1837,7 +1855,7 @@ fn create_tar_zst_single(input: &Path, parent: &Path, stem: &str) -> Result<(), 
 
     let res = Command::new("tar")
         .current_dir(parent)
-        .args(["--zstd", "-cf", output.to_str().unwrap_or(""), file_name])
+        .args(["--zstd", "-cf", output.to_str().unwrap_or(""), "--", file_name])
         .output()
         .map_err(|e| e.to_string())?;
 
@@ -1867,12 +1885,22 @@ fn create_tar_zst_batch(inputs: &[PathBuf]) -> Result<(), String> {
         "󰀼",
     );
 
+    let all_same_parent = inputs.iter().all(|p| p.parent() == Some(parent));
     let mut cmd = Command::new("tar");
-    cmd.current_dir(parent)
-        .args(["--zstd", "-cf", output.to_str().unwrap_or("")]);
-    for p in inputs {
-        if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-            cmd.arg(name);
+    if all_same_parent {
+        cmd.current_dir(parent)
+            .args(["--zstd", "-cf", output.to_str().unwrap_or(""), "--"]);
+        for p in inputs {
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                cmd.arg(name);
+            }
+        }
+    } else {
+        cmd.args(["--zstd", "-cf", output.to_str().unwrap_or("")]);
+        for p in inputs {
+            if let (Some(p_dir), Some(name)) = (p.parent(), p.file_name().and_then(|n| n.to_str())) {
+                cmd.args(["-C", p_dir.to_str().unwrap_or("."), "--", name]);
+            }
         }
     }
 
@@ -1980,6 +2008,7 @@ fn open_in_nvim(input: &Path) -> Result<(), String> {
             &format!("--dir={}", dir.to_string_lossy()),
             "-e",
             "nvim",
+            "--",
             input.to_str().unwrap_or("."),
         ])
         .spawn();
