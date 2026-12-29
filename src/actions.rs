@@ -12,6 +12,169 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const MAX_DATA_URI_BYTES: u64 = 25 * 1024 * 1024;
+const MAX_TEXT_READ_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_JSON_READ_BYTES: u64 = 25 * 1024 * 1024;
+const MAX_IMAGE_CLIPBOARD_BYTES: u64 = 50 * 1024 * 1024;
+const MAX_ARCHIVE_ENTRIES: usize = 5_000;
+const MAX_ARCHIVE_EXPANDED_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
+const MAX_ARCHIVE_INSPECT_SECS: u64 = 15;
+const MAX_ARCHIVE_EXTRACT_SECS: u64 = 120;
+const MAX_ARCHIVE_LIST_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+
+/// Opens a regular file, verifies its size via file-descriptor metadata BEFORE allocating
+/// or reading, and enforces a hard `take(max_bytes + 1)` cap against concurrent growth.
+fn read_file_bounded(input: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let file = File::open(input).map_err(|e| format!("Could not open file: {}", e))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Could not read file metadata: {}", e))?;
+
+    if !meta.is_file() {
+        return Err("Target is not a regular file".to_string());
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "File size ({}) exceeds the {} limit",
+            crate::context::format_size(meta.len()),
+            crate::context::format_size(max_bytes)
+        ));
+    }
+
+    let mut buf = Vec::with_capacity((meta.len().min(max_bytes)) as usize);
+    let mut limited = file.take(max_bytes + 1);
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Could not read file: {}", e))?;
+
+    if buf.len() as u64 > max_bytes {
+        return Err(format!(
+            "File grew past the {} limit while reading",
+            crate::context::format_size(max_bytes)
+        ));
+    }
+
+    Ok(buf)
+}
+
+fn read_text_bounded(input: &Path, max_bytes: u64) -> Result<String, String> {
+    let bytes = read_file_bounded(input, max_bytes)?;
+    String::from_utf8(bytes).map_err(|_| "File is not valid UTF-8 text".to_string())
+}
+
+fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<bool, String> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Failed to start command: {}", e))?;
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status.success()),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "Operation timed out after {} seconds",
+                        timeout.as_secs()
+                    ));
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                thread::sleep(remaining.min(Duration::from_millis(50)));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Failed waiting for command: {}", e));
+            }
+        }
+    }
+}
+
+fn read_command_output_bounded(
+    cmd: &mut Command,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Failed to start command: {}", e))?;
+
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Failed to capture stdout".to_string())?;
+
+    let reader_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        let mut truncated = false;
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if buf.len() + n > max_bytes {
+                        let remain = max_bytes.saturating_sub(buf.len());
+                        buf.extend_from_slice(&chunk[..remain]);
+                        truncated = true;
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                Err(_) => break,
+            }
+        }
+        (buf, truncated)
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader_handle.join();
+                    return Err(format!(
+                        "Archive inspection timed out after {} seconds",
+                        timeout.as_secs()
+                    ));
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                thread::sleep(remaining.min(Duration::from_millis(40)));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader_handle.join();
+                return Err(e.to_string());
+            }
+        }
+    };
+
+    let (buf, truncated) = reader_handle
+        .join()
+        .map_err(|_| "Archive reader thread panicked".to_string())?;
+
+    if truncated {
+        return Err("Archive listing exceeds safety size limit".to_string());
+    }
+    if !status.success() {
+        return Err("Archive inspection command failed".to_string());
+    }
+    Ok(buf)
+}
 
 pub fn wl_copy(text: &str) {
     if let Ok(mut child) = Command::new("wl-copy")
@@ -325,7 +488,7 @@ fn copy_image_to_clipboard(input: &Path) -> Result<(), String> {
         .to_lowercase();
 
     if ext == "png" {
-        let data = fs::read(input).map_err(|e| e.to_string())?;
+        let data = read_file_bounded(input, MAX_IMAGE_CLIPBOARD_BYTES)?;
         if wl_copy_bytes("image/png", &data) {
             notify::info(
                 "Image copied to clipboard",
@@ -1138,7 +1301,7 @@ fn format_json_file(
     stem: &str,
     pretty: bool,
 ) -> Result<(), String> {
-    let raw = fs::read_to_string(input).map_err(|e| e.to_string())?;
+    let raw = read_text_bounded(input, MAX_JSON_READ_BYTES)?;
     let parsed: Value =
         serde_json::from_str(&raw).map_err(|e| format!("Invalid JSON: {}", e))?;
 
@@ -1175,7 +1338,7 @@ fn html_escape(s: &str) -> String {
 
 fn convert_md_to_html(input: &Path, parent: &Path, stem: &str) -> Result<(), String> {
     let output = unique_output_path(parent, stem, "html");
-    let md = fs::read_to_string(input).map_err(|e| e.to_string())?;
+    let md = read_text_bounded(input, MAX_TEXT_READ_BYTES)?;
 
     let mut body = String::new();
     for line in md.lines() {
@@ -1214,7 +1377,7 @@ fn convert_md_to_html(input: &Path, parent: &Path, stem: &str) -> Result<(), Str
 }
 
 fn copy_text_content(input: &Path) -> Result<(), String> {
-    let text = fs::read_to_string(input).map_err(|e| format!("Error reading text: {}", e))?;
+    let text = read_text_bounded(input, MAX_TEXT_READ_BYTES)?;
     wl_copy(&text);
     notify::info(
         "Content copied to clipboard",
@@ -1304,37 +1467,41 @@ fn open_in_blender(input: &Path) -> Result<(), String> {
 
 fn list_archive_contents(input: &Path) -> Result<(), String> {
     let name_lower = input.to_string_lossy().to_lowercase();
-    let out = if name_lower.ends_with(".zip") {
-        Command::new("unzip")
-            .args(["-l", input.to_str().unwrap_or("")])
-            .output()
+    let mut cmd = if name_lower.ends_with(".zip") {
+        let mut c = Command::new("unzip");
+        c.args(["-l", input.to_str().unwrap_or("")]);
+        c
     } else {
-        Command::new("tar")
-            .args(["-tf", input.to_str().unwrap_or("")])
-            .output()
+        let mut c = Command::new("tar");
+        c.args(["-tf", input.to_str().unwrap_or("")]);
+        c
     };
 
-    if let Ok(o) = out {
-        let text = String::from_utf8_lossy(&o.stdout);
-        let count = text.lines().count();
-        wl_copy(&text);
-        notify::info(
-            "Archive contents (copied)",
-            &format!("{} entries listed to clipboard", count),
-            "󰈙",
-        );
-        return Ok(());
-    }
-    Err("Could not list archive contents".to_string())
+    let out = read_command_output_bounded(
+        &mut cmd,
+        Duration::from_secs(MAX_ARCHIVE_INSPECT_SECS),
+        MAX_ARCHIVE_LIST_OUTPUT_BYTES,
+    )?;
+
+    let text = String::from_utf8_lossy(&out);
+    let count = text.lines().count();
+    wl_copy(&text);
+    notify::info(
+        "Archive contents (copied)",
+        &format!("{} entries listed to clipboard", count),
+        "󰈙",
+    );
+    Ok(())
 }
 
 fn copy_as_data_uri(input: &Path) -> Result<(), String> {
-    let bytes = fs::read(input).map_err(|e| format!("Could not read file: {}", e))?;
-    if bytes.len() > 25 * 1024 * 1024 {
-        let msg = "File exceeds 25 MB limit for clipboard Data URI".to_string();
-        notify::error("File too large", &msg, None);
-        return Err(msg);
-    }
+    let bytes = match read_file_bounded(input, MAX_DATA_URI_BYTES) {
+        Ok(b) => b,
+        Err(msg) => {
+            notify::error("Cannot encode Data URI", &msg, None);
+            return Err(msg);
+        }
+    };
 
     let ext = input
         .extension()
@@ -1922,49 +2089,189 @@ fn create_tar_zst_batch(inputs: &[PathBuf]) -> Result<(), String> {
     Ok(())
 }
 
-fn extract_archive(input: &Path, parent: &Path, stem: &str) -> Result<(), String> {
-    let clean_stem = stem.strip_suffix(".tar").unwrap_or(stem);
-    let out_dir = unique_output_path(parent, &format!("{}_extracted", clean_stem), "")
-        .with_extension("");
-    // Strip trailing dot if any
-    let out_dir = PathBuf::from(out_dir.to_string_lossy().trim_end_matches('.'));
-    fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+fn has_unsafe_archive_path(entry_path: &str) -> bool {
+    if entry_path.starts_with('/') || entry_path.starts_with('\\') {
+        return true;
+    }
+    entry_path
+        .split(['/', '\\'])
+        .any(|seg| seg == "..")
+}
 
+/// Validates `unzip -Z -l` or `tar -tvf` listing text against strict safety ceilings:
+/// - Maximum entry count (`max_entries`)
+/// - Maximum total expanded size (`max_expanded_bytes`)
+/// - Rejects path traversal (`..`, leading `/`) and unsafe symlink/device/FIFO entries.
+fn validate_archive_listing(
+    listing: &str,
+    is_zip: bool,
+    max_entries: usize,
+    max_expanded_bytes: u64,
+) -> Result<(usize, u64), String> {
+    let mut entries: usize = 0;
+    let mut total_bytes: u64 = 0;
+
+    for raw_line in listing.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if is_zip
+            && (line.starts_with("Archive:")
+                || line.starts_with("Zip file size:")
+                || line.ends_with("uncompressed")
+                || line.contains("bytes uncompressed,"))
+        {
+            continue;
+        }
+
+        let first_char = line.chars().next().unwrap_or(' ');
+        // Expect standard Unix permission mode column (`-`, `d`, `l`, `b`, `c`, `p`, `h`)
+        if !matches!(first_char, '-' | 'd' | 'l' | 'b' | 'c' | 'p' | 'h') {
+            continue;
+        }
+        if matches!(first_char, 'l' | 'b' | 'c' | 'p') {
+            return Err(format!(
+                "Refusing archive containing symlink or special device entry: {}",
+                line
+            ));
+        }
+
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        let (size, entry_path) = if is_zip {
+            // Format: perms version os uncomp_size type comp_size method date time path...
+            if cols.len() < 10 {
+                continue;
+            }
+            let sz = cols[3].parse::<u64>().unwrap_or(0);
+            let p = cols[9..].join(" ");
+            (sz, p)
+        } else {
+            // Format: perms owner/group size date time path...
+            if cols.len() < 6 {
+                continue;
+            }
+            let sz = cols[2].parse::<u64>().unwrap_or(0);
+            let p = cols[5..].join(" ");
+            (sz, p)
+        };
+
+        if has_unsafe_archive_path(&entry_path) {
+            return Err(format!(
+                "Refusing archive with unsafe path traversal entry: {}",
+                entry_path
+            ));
+        }
+
+        entries += 1;
+        if entries > max_entries {
+            return Err(format!(
+                "Archive exceeds maximum entry limit ({} entries)",
+                max_entries
+            ));
+        }
+
+        total_bytes = total_bytes.saturating_add(size);
+        if total_bytes > max_expanded_bytes {
+            return Err(format!(
+                "Archive expanded size exceeds {} safety limit",
+                crate::context::format_size(max_expanded_bytes)
+            ));
+        }
+    }
+
+    Ok((entries, total_bytes))
+}
+
+fn inspect_archive_limits(input: &Path, is_zip: bool) -> Result<(usize, u64), String> {
+    let mut cmd = if is_zip {
+        let mut c = Command::new("unzip");
+        c.args(["-Z", "-l", input.to_str().unwrap_or("")]);
+        c
+    } else {
+        let mut c = Command::new("tar");
+        c.args(["-tvf", input.to_str().unwrap_or("")]);
+        c
+    };
+
+    let out = read_command_output_bounded(
+        &mut cmd,
+        Duration::from_secs(MAX_ARCHIVE_INSPECT_SECS),
+        MAX_ARCHIVE_LIST_OUTPUT_BYTES * 2,
+    )?;
+    let listing = String::from_utf8_lossy(&out);
+    validate_archive_listing(&listing, is_zip, MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_EXPANDED_BYTES)
+}
+
+fn unique_output_dir(base_dir: &Path, name: &str) -> PathBuf {
+    let candidate = base_dir.join(name);
+    if !candidate.exists() && fs::symlink_metadata(&candidate).is_err() {
+        return candidate;
+    }
+    for i in 1..1000 {
+        let numbered = base_dir.join(format!("{}_{}", name, i));
+        if !numbered.exists() && fs::symlink_metadata(&numbered).is_err() {
+            return numbered;
+        }
+    }
+    base_dir.join(format!("{}_{}", name, secure_tmp::random_hex(4)))
+}
+
+fn extract_archive(input: &Path, parent: &Path, stem: &str) -> Result<(), String> {
     let notif_id = notify::progress(
-        "Extracting archive…",
+        "Inspecting archive…",
         &input.file_name().unwrap_or_default().to_string_lossy(),
         "󰿺",
     );
 
     let name_lower = input.to_string_lossy().to_lowercase();
-    let status = if name_lower.ends_with(".zip") {
-        Command::new("unzip")
-            .args([
-                "-q",
-                input.to_str().unwrap_or(""),
-                "-d",
-                out_dir.to_str().unwrap_or(""),
-            ])
-            .status()
-    } else {
-        Command::new("tar")
-            .args([
-                "-xf",
-                input.to_str().unwrap_or(""),
-                "-C",
-                out_dir.to_str().unwrap_or(""),
-            ])
-            .status()
+    let is_zip = name_lower.ends_with(".zip");
+
+    // Pre-flight zip-bomb / tar-bomb / traversal verification before writing to disk
+    let (entry_count, expanded_bytes) = match inspect_archive_limits(input, is_zip) {
+        Ok(stats) => stats,
+        Err(msg) => {
+            notify::error("Extraction blocked", &msg, notif_id);
+            return Err(msg);
+        }
     };
 
-    match status {
-        Ok(s) if s.success() => {
+    let clean_stem = stem.strip_suffix(".tar").unwrap_or(stem);
+    let out_dir = unique_output_dir(parent, &format!("{}_extracted", clean_stem));
+    fs::create_dir(&out_dir).map_err(|e| e.to_string())?;
+
+    let mut cmd = if is_zip {
+        let mut c = Command::new("unzip");
+        c.args([
+            "-q",
+            input.to_str().unwrap_or(""),
+            "-d",
+            out_dir.to_str().unwrap_or(""),
+        ]);
+        c
+    } else {
+        let mut c = Command::new("tar");
+        c.args([
+            "--no-same-owner",
+            "--no-same-permissions",
+            "-xf",
+            input.to_str().unwrap_or(""),
+            "-C",
+            out_dir.to_str().unwrap_or(""),
+        ]);
+        c
+    };
+
+    match run_command_with_timeout(&mut cmd, Duration::from_secs(MAX_ARCHIVE_EXTRACT_SECS)) {
+        Ok(true) => {
             wl_copy(&out_dir.to_string_lossy());
             notify::done_dir(
                 "Archive extracted",
                 &format!(
-                    "Folder: {}",
-                    out_dir.file_name().unwrap_or_default().to_string_lossy()
+                    "{} ({} items, {})",
+                    out_dir.file_name().unwrap_or_default().to_string_lossy(),
+                    entry_count,
+                    crate::context::format_size(expanded_bytes)
                 ),
                 "󰿺",
                 notif_id,
@@ -1972,9 +2279,15 @@ fn extract_archive(input: &Path, parent: &Path, stem: &str) -> Result<(), String
             );
             Ok(())
         }
-        _ => {
+        Ok(false) => {
+            let _ = fs::remove_dir_all(&out_dir);
             notify::error("Error extracting", "Could not decompress archive.", notif_id);
             Err("extract failed".to_string())
+        }
+        Err(msg) => {
+            let _ = fs::remove_dir_all(&out_dir);
+            notify::error("Extraction aborted", &msg, notif_id);
+            Err(msg)
         }
     }
 }
@@ -2042,5 +2355,56 @@ mod tests {
             html_escape("<script>alert(\"x\")</script>"),
             "&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;"
         );
+    }
+
+    #[test]
+    fn test_read_file_bounded_rejects_oversized_before_loading() {
+        let dir = secure_tmp::get_secure_runtime_dir().expect("runtime dir");
+        let payload = vec![b'A'; 4096];
+        let path = secure_tmp::write_private_file(&dir, "big", "bin", &payload).expect("write");
+
+        let err = read_file_bounded(&path, 1024).expect_err("must reject oversized file");
+        assert!(err.contains("exceeds"));
+
+        let ok = read_file_bounded(&path, 4096).expect("must accept file within limit");
+        assert_eq!(ok.len(), 4096);
+
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_validate_archive_listing_enforces_limits_and_blocks_traversal() {
+        let good_zip = concat!(
+            "Archive:  /tmp/test.zip\n",
+            "Zip file size: 172 bytes, number of entries: 1\n",
+            "-rw-r--r--  3.0 unx      512 tx      100 defN 26-Dec-29 12:07 docs/readme.txt\n",
+            "1 file, 512 bytes uncompressed, 100 bytes compressed: 80.5%\n"
+        );
+        let (count, bytes) = validate_archive_listing(good_zip, true, 100, 1024).unwrap();
+        assert_eq!((count, bytes), (1, 512));
+
+        // Exceeds expanded byte ceiling (zip bomb)
+        assert!(validate_archive_listing(good_zip, true, 100, 256).is_err());
+
+        // Exceeds entry count ceiling
+        assert!(validate_archive_listing(good_zip, true, 0, 4096).is_err());
+
+        // Rejects symlink entry
+        let symlink_tar = "lrwxrwxrwx user/user 0 2026-12-29 12:07 link -> /etc/passwd\n";
+        assert!(validate_archive_listing(symlink_tar, false, 100, 4096).is_err());
+
+        // Rejects path traversal
+        let traversal_tar = "-rw-r--r-- user/user 12 2026-12-29 12:07 ../evil.sh\n";
+        assert!(validate_archive_listing(traversal_tar, false, 100, 4096).is_err());
+    }
+
+    #[test]
+    fn test_run_command_with_timeout_kills_hung_process() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("10");
+        let start = Instant::now();
+        let res = run_command_with_timeout(&mut cmd, Duration::from_millis(120));
+        assert!(res.is_err());
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 }

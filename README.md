@@ -72,15 +72,24 @@ Select one or multiple files in **Files (`folio`)** — or copy a file/screensho
 
 ## 🚀 Installation
 
-### Via Omarchy Plugin CLI
+### 1. Install the Omarchy Shell Overlay Plugin
 
 ```bash
 omarchy plugin add https://github.com/JeffCortez23/omarchy-pie.git --enable
 ```
 
-When enabled, `Service.qml` automatically runs `omarchy-pie install-hooks` to:
-1. Symlink `~/.local/bin/omarchy-pie` to the plugin binary.
-2. Register the native **Files (`folio`)** right-click plugin in `~/.local/share/folio/plugins/omarchy-pie/` (press `F5` in any already-open Folio window to load it immediately).
+### 2. Build the Rust Backend from Source (`--locked`)
+
+No precompiled executable binary is bundled in this repository so you always run code built directly from the reviewed Rust source and pinned `Cargo.lock`:
+
+```bash
+cd ~/.config/omarchy/plugins/io.github.jeffcortez23.omarchy-pie
+cargo build --release --locked
+install -Dm755 target/release/omarchy-pie ~/.local/bin/omarchy-pie
+~/.local/bin/omarchy-pie install-hooks
+```
+
+`omarchy-pie install-hooks` registers the native **Files (`folio`)** right-click plugin in `~/.local/share/folio/plugins/omarchy-pie/` with owner-only permissions (`0700`/`0600`). Press `F5` in any open Folio window to load it immediately.
 
 ### Recommended Hyprland Keybinding (`~/.config/hypr/bindings.lua`)
 
@@ -151,21 +160,20 @@ omarchy-pie stop-share
 
 ## 🔒 Security Design
 
+- **Source-Only Verifiable Build**: No opaque prebuilt ELF binaries are checked into the repository, and no startup `Service.qml` executes code automatically on shell load. Users compile directly from the reviewed Rust source with `cargo build --release --locked`.
 - **Owner-only Runtime Directory**: All temporary files (clipboard screenshots, QR SVGs, staged ZIPs, PID files) are written inside a verified `$XDG_RUNTIME_DIR/omarchy-pie` directory (fallback `/tmp/omarchy-pie-<uid>`) with strict UID ownership, mode `0700`, and symlink rejection.
-- **Exclusive Private Files**: Every temp file is created atomically with `O_CREAT | O_EXCL` and mode `0600`.
-- **Hardened Wi-Fi QR Server**: Enforces an unguessable per-session URL token, bounded HTTP request reads (`<= 4 KiB`), monotonic 600-second expiration across `accept()`, header reads, file open, and chunked writes, plus PID process-name verification before signaling.
+- **Exclusive Private Files & Bounded Reads**: Every temp file is created atomically with `O_CREAT | O_EXCL` and mode `0600`. All in-memory file reads (Data URI, clipboard copy, JSON, Markdown) validate file-descriptor metadata size **before** allocating or reading and enforce hard `take(limit + 1)` ceilings.
+- **Bounded Archive Extraction**: Pre-flight inspection enforces strict limits on entry count (≤ 5,000), total expanded size (≤ 1 GiB), symlinks/devices, and path traversal (`..` / leading `/`) before writing to disk, plus hard wall-clock timeouts (15 s inspect, 120 s extract) with automatic cleanup on abort.
+- **Hardened Wi-Fi QR Server**: Enforces an unguessable per-session URL token, bounded HTTP request reads (`<= 8 KiB`), monotonic 600-second expiration across `accept()`, header reads, file open, and chunked writes, plus PID process-name verification before signaling.
 - **Owner-only `chmod +x`**: Preserves existing group/other isolation (`0600` becomes `0700`, never `0755`).
 - **PlainText QML UI**: Every QML `Text` element explicitly sets `textFormat: Text.PlainText`, and zero shell string interpolation is used in scripts or hooks.
 
 ---
 
-## 🛠️ Building from Source
+## 🛠️ Running Tests
 
 ```bash
-cargo test
-cargo build --release
-cp target/release/omarchy-pie bin/omarchy-pie
-omarchy plugin add . --enable
+cargo test --locked
 ```
 
 ---
@@ -175,18 +183,18 @@ omarchy plugin add . --enable
 ```text
 omarchy-pie/
 ├── Cargo.toml            # Rust metadata & dependencies
+├── Cargo.lock            # Pinned dependency lockfile
 ├── src/
 │   ├── main.rs           # CLI, multi-target resolution, Folio chooser & shell IPC
 │   ├── context.rs        # Single-file & multi-file batch radial menu builder
-│   ├── actions.rs        # File actions (ImageMagick, Rust image, FFmpeg, OCR, PDF, CSV)
+│   ├── actions.rs        # Bounded file & archive actions (ImageMagick, Rust image, FFmpeg, OCR)
 │   ├── share.rs          # LocalSend, 0x0.st & hardened ephemeral Wi-Fi QR HTTP server
 │   ├── notify.rs         # Native omarchy-notification-send with progress & Folio actions
-│   ├── hooks.rs          # Symlink & native Folio right-click plugin installer
+│   ├── hooks.rs          # Native Folio right-click plugin installer (explicit CLI step)
 │   └── secure_tmp.rs     # Verified 0700 runtime dir & O_CREAT|O_EXCL 0600 files
 ├── PieOverlay.qml        # Omarchy-native Quickshell radial wheel & QR card
-├── Service.qml           # Plugin startup hook runner
 ├── i18n/                 # Live Omarchy translations (en.json, es.json)
-├── manifest.json         # Omarchy plugin manifest (service + overlay)
+├── manifest.json         # Omarchy plugin manifest (overlay only)
 ├── preview.png           # Marketplace preview banner
 ├── CHANGELOG.md          # Release history
 └── LICENSE               # MIT License

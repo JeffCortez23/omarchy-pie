@@ -7,12 +7,10 @@
   "license": "MIT",
   "description": "Context-aware radial action wheel for Omarchy and Folio — batch convert, scale, optimize, normalize, OCR, LocalSend, and Wi-Fi QR share.",
   "kinds": [
-    "service",
     "overlay"
   ],
   "keepLoaded": false,
   "entryPoints": {
-    "service": "Service.qml",
     "overlay": "PieOverlay.qml"
   }
 }

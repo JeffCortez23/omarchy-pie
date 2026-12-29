@@ -127,9 +127,6 @@ Item {
   }
 
   function resolveBinaryPath() {
-    if (root.manifest && root.manifest.__sourceDir) {
-      return String(root.manifest.__sourceDir).replace(/\/$/, "") + "/bin/omarchy-pie"
-    }
     return root.homePath + "/.local/bin/omarchy-pie"
   }
 

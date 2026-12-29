@@ -28,6 +28,11 @@ All notable changes to the **Omarchy Pie** plugin will be documented in this fil
   - `copy_image` (copy image pixels to Wayland clipboard), `pdf_to_text` (`pdftotext`), and ImageMagick (`magick`) support for HEIC, JPEG XL, SVG, and AVIF.
 
 ### Security
+- **Source-Only Verifiable Build**:
+  - Removed the checked-in `bin/omarchy-pie` ELF binary and automatic `Service.qml` startup hook runner; `manifest.json` is now purely `"overlay"` and users compile directly from the reviewed Rust source with `cargo build --release --locked`.
+- **Bounded File Reads & Archive Extraction (`src/actions.rs`)**:
+  - Added `read_file_bounded` checking opened file-descriptor metadata size BEFORE reading and enforcing a hard `take(limit + 1)` cap across Data URI (`25 MiB`), clipboard images (`50 MiB`), JSON (`25 MiB`), Markdown, and text copy (`10 MiB`).
+  - Added pre-flight archive inspection and bounded extraction (`extract_archive` & `list_archive_contents`) enforcing max 5,000 entries, max 1 GiB expanded size, symlink/device/traversal rejection, 15 s inspection timeout, 120 s extraction timeout, and automatic cleanup of partial output directories on abort.
 - **Hardened Wi-Fi QR HTTP Server (`src/share.rs`)**:
   - Replaced wall-clock timeout with monotonic `Instant` 600-second deadline enforced before `accept()`, during bounded header reads (`<= 4096` bytes, total header timeout `min(5s, remaining)`), before opening the file, and during chunked streaming transfers.
   - Added cryptographic random 16-hex-char per-session URL token verified on every request.
