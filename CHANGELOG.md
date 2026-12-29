@@ -30,7 +30,8 @@ All notable changes to the **Omarchy Pie** plugin will be documented in this fil
 ### Security
 - **Source-Only Verifiable Build**:
   - Removed the checked-in `bin/omarchy-pie` ELF binary and automatic `Service.qml` startup hook runner; `manifest.json` is now purely `"overlay"` and users compile directly from the reviewed Rust source with `cargo build --release --locked`.
-- **Bounded File Reads & Archive Extraction (`src/actions.rs`)**:
+- **Bounded Clipboard & File Reads + Archive Extraction (`src/main.rs`, `src/actions.rs`)**:
+  - Added `read_command_stdout_bounded` and `capture_clipboard_png_bounded` in `src/main.rs` to enforce strict byte limits and wall-clock deadlines on all `wl-paste` clipboard captures (`64 KiB` / `2 s` for MIME type lists, `512 KiB` / `2 s` for URI lists & text paths, `25 MiB` / `5 s` for PNG screenshots), killing stalled or overflowing clipboard processes immediately and rejecting oversized selections (and `> 512` path entries or `> 4096 B` lines) before opening files or writing temporary PNGs.
   - Added `read_file_bounded` checking opened file-descriptor metadata size BEFORE reading and enforcing a hard `take(limit + 1)` cap across Data URI (`25 MiB`), clipboard images (`50 MiB`), JSON (`25 MiB`), Markdown, and text copy (`10 MiB`).
   - Added TOCTOU-free single-copy archive inspection and bounded extraction (`extract_archive` & `list_archive_contents`): copies the selected archive once into a private `0600` file (max 512 MiB) inside the verified `0700` runtime directory, inspects and extracts that same private copy into an owner-only `0700` staging directory with kernel `RLIMIT_FSIZE`, live in-flight entry-count (`<= 5,000`), expanded-byte (`<= 1 GiB`), symlink/hardlink/device rejection, 15 s inspection / 120 s extraction timeouts, atomic `RENAME_NOREPLACE` publishing, and automatic cleanup on abort.
 - **Hardened Wi-Fi QR HTTP Server (`src/share.rs`)**:
