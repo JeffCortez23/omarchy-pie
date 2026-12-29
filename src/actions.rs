@@ -7,9 +7,12 @@ use image::{GenericImageView, ImageFormat};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::ffi::CString;
+use std::fs::{self, DirBuilder, File, Permissions};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -19,6 +22,7 @@ const MAX_DATA_URI_BYTES: u64 = 25 * 1024 * 1024;
 const MAX_TEXT_READ_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_JSON_READ_BYTES: u64 = 25 * 1024 * 1024;
 const MAX_IMAGE_CLIPBOARD_BYTES: u64 = 50 * 1024 * 1024;
+const MAX_ARCHIVE_INPUT_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB compressed copy cap
 const MAX_ARCHIVE_ENTRIES: usize = 5_000;
 const MAX_ARCHIVE_EXPANDED_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
 const MAX_ARCHIVE_INSPECT_SECS: u64 = 15;
@@ -63,39 +67,6 @@ fn read_file_bounded(input: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
 fn read_text_bounded(input: &Path, max_bytes: u64) -> Result<String, String> {
     let bytes = read_file_bounded(input, max_bytes)?;
     String::from_utf8(bytes).map_err(|_| "File is not valid UTF-8 text".to_string())
-}
-
-fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<bool, String> {
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("Failed to start command: {}", e))?;
-
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(status.success()),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!(
-                        "Operation timed out after {} seconds",
-                        timeout.as_secs()
-                    ));
-                }
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                thread::sleep(remaining.min(Duration::from_millis(50)));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("Failed waiting for command: {}", e));
-            }
-        }
-    }
 }
 
 fn read_command_output_bounded(
@@ -1473,7 +1444,7 @@ fn list_archive_contents(input: &Path) -> Result<(), String> {
         c
     } else {
         let mut c = Command::new("tar");
-        c.args(["-tf", input.to_str().unwrap_or("")]);
+        c.args(["--force-local", "-tf", input.to_str().unwrap_or("")]);
         c
     };
 
@@ -2098,10 +2069,160 @@ fn has_unsafe_archive_path(entry_path: &str) -> bool {
         .any(|seg| seg == "..")
 }
 
+struct TempFileGuard {
+    path: PathBuf,
+}
+
+impl TempFileGuard {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+struct TempDirGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempDirGuard {
+    fn path(&self) -> &Path {
+        self.path.as_deref().unwrap_or_else(|| Path::new(""))
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.path {
+            remove_dir_all_force(p);
+        }
+    }
+}
+
+/// Removes a directory tree even if adversarial archive entries set read-only permissions.
+/// Never follows symlinks while relaxing modes.
+fn remove_dir_all_force(root: &Path) {
+    if fs::remove_dir_all(root).is_ok() {
+        return;
+    }
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if let Ok(meta) = fs::symlink_metadata(&dir) {
+            if meta.file_type().is_symlink() {
+                let _ = fs::remove_file(&dir);
+                continue;
+            }
+            if meta.is_dir() {
+                let _ = fs::set_permissions(&dir, Permissions::from_mode(0o700));
+                if let Ok(entries) = fs::read_dir(&dir) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if let Ok(m) = fs::symlink_metadata(&p) {
+                            if m.file_type().is_symlink() {
+                                let _ = fs::remove_file(&p);
+                            } else if m.is_dir() {
+                                stack.push(p);
+                            } else {
+                                let _ = fs::set_permissions(&p, Permissions::from_mode(0o600));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(root);
+}
+
+fn archive_copy_ext(input: &Path) -> &'static str {
+    let lower = input
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if lower.ends_with(".zip") {
+        "zip"
+    } else if lower.ends_with(".tar.zst") {
+        "tar.zst"
+    } else if lower.ends_with(".tar.gz") {
+        "tar.gz"
+    } else if lower.ends_with(".tar.xz") {
+        "tar.xz"
+    } else if lower.ends_with(".tar.bz2") {
+        "tar.bz2"
+    } else if lower.ends_with(".tgz") {
+        "tgz"
+    } else if lower.ends_with(".txz") {
+        "txz"
+    } else if lower.ends_with(".tbz2") {
+        "tbz2"
+    } else if lower.ends_with(".tzst") {
+        "tzst"
+    } else if lower.ends_with(".tar") {
+        "tar"
+    } else {
+        "archive"
+    }
+}
+
+/// Copies the selected archive ONCE into a private `0600` file inside our verified
+/// owner-only runtime directory, enforcing a strict compressed input byte cap.
+/// Both pre-flight inspection and extraction operate exclusively on this private copy
+/// so the source file cannot be swapped between checks (eliminating TOCTOU).
+fn copy_archive_to_private_temp(
+    input: &Path,
+    runtime_dir: &Path,
+    max_bytes: u64,
+) -> Result<TempFileGuard, String> {
+    let file = File::open(input).map_err(|e| format!("Could not open archive: {}", e))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Could not read archive metadata: {}", e))?;
+
+    if !meta.is_file() {
+        return Err("Archive target is not a regular file".to_string());
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "Archive size ({}) exceeds the {} safety limit",
+            crate::context::format_size(meta.len()),
+            crate::context::format_size(max_bytes)
+        ));
+    }
+
+    let ext = archive_copy_ext(input);
+    let (mut dst, copy_path) = secure_tmp::create_private_file(runtime_dir, "archive_src", ext)?;
+    let guard = TempFileGuard { path: copy_path };
+
+    let mut limited = file.take(max_bytes.saturating_add(1));
+    let copied = std::io::copy(&mut limited, &mut dst)
+        .map_err(|e| format!("Failed to copy archive to private temp storage: {}", e))?;
+
+    if copied > max_bytes {
+        return Err(format!(
+            "Archive grew past the {} safety limit while copying",
+            crate::context::format_size(max_bytes)
+        ));
+    }
+
+    dst.flush()
+        .map_err(|e| format!("Failed to flush private archive copy: {}", e))?;
+    drop(dst);
+
+    Ok(guard)
+}
+
 /// Validates `unzip -Z -l` or `tar -tvf` listing text against strict safety ceilings:
 /// - Maximum entry count (`max_entries`)
 /// - Maximum total expanded size (`max_expanded_bytes`)
-/// - Rejects path traversal (`..`, leading `/`) and unsafe symlink/device/FIFO entries.
+/// - Rejects path traversal (`..`, leading `/`) and unsafe symlink/hardlink/device/FIFO entries.
 fn validate_archive_listing(
     listing: &str,
     is_zip: bool,
@@ -2119,6 +2240,7 @@ fn validate_archive_listing(
         if is_zip
             && (line.starts_with("Archive:")
                 || line.starts_with("Zip file size:")
+                || line == "Empty zipfile."
                 || line.ends_with("uncompressed")
                 || line.contains("bytes uncompressed,"))
         {
@@ -2126,13 +2248,15 @@ fn validate_archive_listing(
         }
 
         let first_char = line.chars().next().unwrap_or(' ');
-        // Expect standard Unix permission mode column (`-`, `d`, `l`, `b`, `c`, `p`, `h`)
-        if !matches!(first_char, '-' | 'd' | 'l' | 'b' | 'c' | 'p' | 'h') {
-            continue;
-        }
-        if matches!(first_char, 'l' | 'b' | 'c' | 'p') {
+        if matches!(first_char, 'l' | 'h' | 'b' | 'c' | 'p') {
             return Err(format!(
-                "Refusing archive containing symlink or special device entry: {}",
+                "Refusing archive containing symlink, hardlink, or special device entry: {}",
+                line
+            ));
+        }
+        if !matches!(first_char, '-' | 'd') {
+            return Err(format!(
+                "Refusing archive with unsupported entry type: {}",
                 line
             ));
         }
@@ -2141,17 +2265,21 @@ fn validate_archive_listing(
         let (size, entry_path) = if is_zip {
             // Format: perms version os uncomp_size type comp_size method date time path...
             if cols.len() < 10 {
-                continue;
+                return Err(format!("Malformed ZIP listing entry: {}", line));
             }
-            let sz = cols[3].parse::<u64>().unwrap_or(0);
+            let sz = cols[3]
+                .parse::<u64>()
+                .map_err(|_| format!("Unable to parse ZIP entry size: {}", line))?;
             let p = cols[9..].join(" ");
             (sz, p)
         } else {
             // Format: perms owner/group size date time path...
             if cols.len() < 6 {
-                continue;
+                return Err(format!("Malformed tar listing entry: {}", line));
             }
-            let sz = cols[2].parse::<u64>().unwrap_or(0);
+            let sz = cols[2]
+                .parse::<u64>()
+                .map_err(|_| format!("Unable to parse tar entry size: {}", line))?;
             let p = cols[5..].join(" ");
             (sz, p)
         };
@@ -2183,14 +2311,19 @@ fn validate_archive_listing(
     Ok((entries, total_bytes))
 }
 
-fn inspect_archive_limits(input: &Path, is_zip: bool) -> Result<(usize, u64), String> {
+fn inspect_archive_limits(
+    archive: &Path,
+    is_zip: bool,
+    max_entries: usize,
+    max_expanded_bytes: u64,
+) -> Result<(usize, u64), String> {
     let mut cmd = if is_zip {
         let mut c = Command::new("unzip");
-        c.args(["-Z", "-l", input.to_str().unwrap_or("")]);
+        c.args(["-Z", "-l", archive.to_str().unwrap_or("")]);
         c
     } else {
         let mut c = Command::new("tar");
-        c.args(["-tvf", input.to_str().unwrap_or("")]);
+        c.args(["--force-local", "-tvf", archive.to_str().unwrap_or("")]);
         c
     };
 
@@ -2200,7 +2333,257 @@ fn inspect_archive_limits(input: &Path, is_zip: bool) -> Result<(usize, u64), St
         MAX_ARCHIVE_LIST_OUTPUT_BYTES * 2,
     )?;
     let listing = String::from_utf8_lossy(&out);
-    validate_archive_listing(&listing, is_zip, MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_EXPANDED_BYTES)
+    validate_archive_listing(&listing, is_zip, max_entries, max_expanded_bytes)
+}
+
+/// Walks an extraction staging directory iteratively without following symlinks,
+/// enforcing live entry-count, expanded-byte, and file-type safety ceilings.
+fn measure_dir_tree_limits(
+    root: &Path,
+    max_entries: usize,
+    max_bytes: u64,
+    allow_vanished: bool,
+) -> Result<(usize, u64), String> {
+    let mut entries: usize = 0;
+    let mut total_bytes: u64 = 0;
+    let mut stack = vec![root.to_path_buf()];
+
+    while let Some(dir) = stack.pop() {
+        let read_dir = match fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) if allow_vanished && e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("Failed to inspect extracted directory: {}", e)),
+        };
+
+        for item in read_dir {
+            let entry = match item {
+                Ok(e) => e,
+                Err(e) if allow_vanished && e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("Failed to read extracted entry: {}", e)),
+            };
+            let path = entry.path();
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(e) if allow_vanished && e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("Failed to stat extracted entry: {}", e)),
+            };
+
+            let ft = meta.file_type();
+            if ft.is_symlink() || (!ft.is_file() && !ft.is_dir()) {
+                return Err(format!(
+                    "Refusing extracted symlink or special file: {}",
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                ));
+            }
+            if ft.is_file() && meta.nlink() > 1 {
+                return Err(format!(
+                    "Refusing extracted hardlink entry: {}",
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                ));
+            }
+
+            entries += 1;
+            if entries > max_entries {
+                return Err(format!(
+                    "Extraction exceeded maximum entry limit ({} entries)",
+                    max_entries
+                ));
+            }
+
+            if ft.is_file() {
+                total_bytes = total_bytes.saturating_add(meta.len());
+                if total_bytes > max_bytes {
+                    return Err(format!(
+                        "Extraction exceeded {} expanded size safety limit",
+                        crate::context::format_size(max_bytes)
+                    ));
+                }
+            } else if ft.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+
+    Ok((entries, total_bytes))
+}
+
+/// Spawns an archive extractor with a kernel `RLIMIT_FSIZE` cap and actively monitors
+/// the private staging directory during extraction to enforce entry-count, expanded-byte,
+/// file-type, and wall-clock limits even if archive headers were spoofed.
+fn run_extract_with_live_limits(
+    cmd: &mut Command,
+    stage_dir: &Path,
+    timeout: Duration,
+    max_entries: usize,
+    max_bytes: u64,
+) -> Result<(usize, u64), String> {
+    let fsize_cap = max_bytes as libc::rlim_t;
+    unsafe {
+        cmd.pre_exec(move || {
+            let mut cur = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::getrlimit(libc::RLIMIT_FSIZE, &mut cur) == 0 {
+                let new_max = if cur.rlim_max == libc::RLIM_INFINITY {
+                    fsize_cap
+                } else {
+                    cur.rlim_max.min(fsize_cap)
+                };
+                let new_cur = new_max.min(fsize_cap);
+                let lim = libc::rlimit {
+                    rlim_cur: new_cur,
+                    rlim_max: new_max,
+                };
+                if libc::setrlimit(libc::RLIMIT_FSIZE, &lim) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Failed to start archive extractor: {}", e))?;
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "Extraction timed out after {} seconds",
+                        timeout.as_secs()
+                    ));
+                }
+                if let Err(limit_err) =
+                    measure_dir_tree_limits(stage_dir, max_entries, max_bytes, true)
+                {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(limit_err);
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                thread::sleep(remaining.min(Duration::from_millis(15)));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Failed waiting for extractor: {}", e));
+            }
+        }
+    };
+
+    if !status.success() {
+        if status.signal() == Some(libc::SIGXFSZ) {
+            return Err(format!(
+                "Extraction exceeded {} expanded size safety limit",
+                crate::context::format_size(max_bytes)
+            ));
+        }
+        // Also surface any live-limit breach that triggered the extractor's non-zero exit
+        if let Err(limit_err) = measure_dir_tree_limits(stage_dir, max_entries, max_bytes, false) {
+            return Err(limit_err);
+        }
+        return Err("Archive extractor returned an error.".to_string());
+    }
+
+    // Final authoritative scan after extractor exits, before publishing staging dir
+    measure_dir_tree_limits(stage_dir, max_entries, max_bytes, false)
+}
+
+fn create_private_staging_dir(parent: &Path) -> Result<TempDirGuard, String> {
+    let pid = std::process::id();
+    let uid = unsafe { libc::getuid() };
+
+    for _ in 0..32 {
+        let name = format!(".omarchy_pie_stage_{}_{}", pid, secure_tmp::random_hex(8));
+        let path = parent.join(name);
+        let mut builder = DirBuilder::new();
+        builder.mode(0o700);
+        builder.recursive(false);
+        match builder.create(&path) {
+            Ok(()) => {
+                let meta = fs::symlink_metadata(&path)
+                    .map_err(|e| format!("Failed to verify staging directory: {}", e))?;
+                if meta.file_type().is_symlink()
+                    || !meta.is_dir()
+                    || meta.uid() != uid
+                    || (meta.permissions().mode() & 0o077) != 0
+                {
+                    remove_dir_all_force(&path);
+                    return Err("Security violation while verifying staging directory".to_string());
+                }
+                return Ok(TempDirGuard { path: Some(path) });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Failed to create staging directory: {}", e)),
+        }
+    }
+
+    Err("Exhausted attempts to create private staging directory".to_string())
+}
+
+fn rename_dir_noreplace(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let c_src = CString::new(src.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path"))?;
+    let c_dst = CString::new(dst.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path"))?;
+
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            c_src.as_ptr(),
+            libc::AT_FDCWD,
+            c_dst.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::ENOSYS) | Some(libc::EINVAL) => {
+            if fs::symlink_metadata(dst).is_ok() {
+                return Err(std::io::Error::from_raw_os_error(libc::EEXIST));
+            }
+            fs::rename(src, dst)
+        }
+        _ => Err(err),
+    }
+}
+
+fn publish_staging_dir(
+    stage_guard: &mut TempDirGuard,
+    parent: &Path,
+    base_name: &str,
+) -> Result<PathBuf, String> {
+    let stage_path = stage_guard.path().to_path_buf();
+    for attempt in 0..64 {
+        let candidate = if attempt == 0 {
+            unique_output_dir(parent, base_name)
+        } else {
+            parent.join(format!("{}_{}", base_name, secure_tmp::random_hex(4)))
+        };
+        match rename_dir_noreplace(&stage_path, &candidate) {
+            Ok(()) => {
+                stage_guard.disarm();
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Failed to publish extracted directory: {}", e)),
+        }
+    }
+    Err("Exhausted attempts to publish extracted directory".to_string())
 }
 
 fn unique_output_dir(base_dir: &Path, name: &str) -> PathBuf {
@@ -2217,53 +2600,95 @@ fn unique_output_dir(base_dir: &Path, name: &str) -> PathBuf {
     base_dir.join(format!("{}_{}", name, secure_tmp::random_hex(4)))
 }
 
+fn extract_archive_with_limits(
+    input: &Path,
+    parent: &Path,
+    stem: &str,
+    runtime_dir: &Path,
+    max_input_bytes: u64,
+    max_entries: usize,
+    max_expanded_bytes: u64,
+    timeout: Duration,
+) -> Result<(PathBuf, usize, u64), String> {
+    let name_lower = input.to_string_lossy().to_lowercase();
+    let is_zip = name_lower.ends_with(".zip");
+
+    // 1. Copy the selected archive ONCE into a private bounded 0600 file
+    let private_copy = copy_archive_to_private_temp(input, runtime_dir, max_input_bytes)?;
+
+    // 2. Inspect THAT EXACT private copy before creating output files
+    inspect_archive_limits(private_copy.path(), is_zip, max_entries, max_expanded_bytes)?;
+
+    // 3. Extract THAT SAME private copy into a private 0700 staging directory
+    //    while enforcing kernel RLIMIT_FSIZE and live entry/byte/type limits
+    let mut stage_guard = create_private_staging_dir(parent)?;
+    let stage_dir = stage_guard.path().to_path_buf();
+
+    let mut cmd = if is_zip {
+        let mut c = Command::new("unzip");
+        c.args([
+            "-q",
+            "-n",
+            private_copy.path().to_str().unwrap_or(""),
+            "-d",
+            stage_dir.to_str().unwrap_or(""),
+        ]);
+        c
+    } else {
+        let mut c = Command::new("tar");
+        c.args([
+            "--force-local",
+            "--no-same-owner",
+            "--no-same-permissions",
+            "--no-overwrite-dir",
+            "-xf",
+            private_copy.path().to_str().unwrap_or(""),
+            "-C",
+            stage_dir.to_str().unwrap_or(""),
+        ]);
+        c
+    };
+
+    let (actual_entries, actual_bytes) =
+        run_extract_with_live_limits(&mut cmd, &stage_dir, timeout, max_entries, max_expanded_bytes)?;
+
+    // 4. Atomically publish validated staging directory without overwriting existing paths
+    let clean_stem = stem.strip_suffix(".tar").unwrap_or(stem);
+    let out_dir = publish_staging_dir(
+        &mut stage_guard,
+        parent,
+        &format!("{}_extracted", clean_stem),
+    )?;
+
+    Ok((out_dir, actual_entries, actual_bytes))
+}
+
 fn extract_archive(input: &Path, parent: &Path, stem: &str) -> Result<(), String> {
     let notif_id = notify::progress(
-        "Inspecting archive…",
+        "Extracting archive…",
         &input.file_name().unwrap_or_default().to_string_lossy(),
         "󰿺",
     );
 
-    let name_lower = input.to_string_lossy().to_lowercase();
-    let is_zip = name_lower.ends_with(".zip");
-
-    // Pre-flight zip-bomb / tar-bomb / traversal verification before writing to disk
-    let (entry_count, expanded_bytes) = match inspect_archive_limits(input, is_zip) {
-        Ok(stats) => stats,
+    let runtime_dir = match secure_tmp::get_secure_runtime_dir() {
+        Ok(d) => d,
         Err(msg) => {
             notify::error("Extraction blocked", &msg, notif_id);
             return Err(msg);
         }
     };
 
-    let clean_stem = stem.strip_suffix(".tar").unwrap_or(stem);
-    let out_dir = unique_output_dir(parent, &format!("{}_extracted", clean_stem));
-    fs::create_dir(&out_dir).map_err(|e| e.to_string())?;
-
-    let mut cmd = if is_zip {
-        let mut c = Command::new("unzip");
-        c.args([
-            "-q",
-            input.to_str().unwrap_or(""),
-            "-d",
-            out_dir.to_str().unwrap_or(""),
-        ]);
-        c
-    } else {
-        let mut c = Command::new("tar");
-        c.args([
-            "--no-same-owner",
-            "--no-same-permissions",
-            "-xf",
-            input.to_str().unwrap_or(""),
-            "-C",
-            out_dir.to_str().unwrap_or(""),
-        ]);
-        c
-    };
-
-    match run_command_with_timeout(&mut cmd, Duration::from_secs(MAX_ARCHIVE_EXTRACT_SECS)) {
-        Ok(true) => {
+    match extract_archive_with_limits(
+        input,
+        parent,
+        stem,
+        &runtime_dir,
+        MAX_ARCHIVE_INPUT_BYTES,
+        MAX_ARCHIVE_ENTRIES,
+        MAX_ARCHIVE_EXPANDED_BYTES,
+        Duration::from_secs(MAX_ARCHIVE_EXTRACT_SECS),
+    ) {
+        Ok((out_dir, entry_count, expanded_bytes)) => {
             wl_copy(&out_dir.to_string_lossy());
             notify::done_dir(
                 "Archive extracted",
@@ -2279,14 +2704,8 @@ fn extract_archive(input: &Path, parent: &Path, stem: &str) -> Result<(), String
             );
             Ok(())
         }
-        Ok(false) => {
-            let _ = fs::remove_dir_all(&out_dir);
-            notify::error("Error extracting", "Could not decompress archive.", notif_id);
-            Err("extract failed".to_string())
-        }
         Err(msg) => {
-            let _ = fs::remove_dir_all(&out_dir);
-            notify::error("Extraction aborted", &msg, notif_id);
+            notify::error("Extraction blocked", &msg, notif_id);
             Err(msg)
         }
     }
@@ -2399,12 +2818,193 @@ mod tests {
     }
 
     #[test]
-    fn test_run_command_with_timeout_kills_hung_process() {
+    fn test_run_extract_with_live_limits_kills_hung_process() {
+        let runtime_dir = secure_tmp::get_secure_runtime_dir().expect("runtime dir");
+        let stage = create_private_staging_dir(&runtime_dir).expect("stage");
         let mut cmd = Command::new("sleep");
         cmd.arg("10");
         let start = Instant::now();
-        let res = run_command_with_timeout(&mut cmd, Duration::from_millis(120));
+        let res = run_extract_with_live_limits(
+            &mut cmd,
+            stage.path(),
+            Duration::from_millis(120),
+            100,
+            1024 * 1024,
+        );
         assert!(res.is_err());
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn test_copy_archive_to_private_temp_enforces_input_cap_and_mode_0600() {
+        let runtime_dir = secure_tmp::get_secure_runtime_dir().expect("runtime dir");
+        let payload = vec![b'Z'; 2048];
+        let src = secure_tmp::write_private_file(&runtime_dir, "src_arch", "zip", &payload)
+            .expect("write src");
+
+        // Rejects archive larger than compressed input cap
+        assert!(copy_archive_to_private_temp(&src, &runtime_dir, 1024).is_err());
+
+        // Succeeds within cap, creates 0600 private copy, and removes copy on drop
+        let copy_path;
+        {
+            let guard = copy_archive_to_private_temp(&src, &runtime_dir, 4096)
+                .expect("copy within cap");
+            copy_path = guard.path().to_path_buf();
+            assert_ne!(copy_path, src);
+            let meta = fs::symlink_metadata(&copy_path).expect("copy meta");
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+            assert_eq!(meta.len(), 2048);
+            assert!(copy_path.to_string_lossy().ends_with(".zip"));
+        }
+        assert!(
+            !copy_path.exists(),
+            "private archive copy must be deleted when guard drops"
+        );
+
+        let _ = fs::remove_file(src);
+    }
+
+    #[test]
+    fn test_measure_dir_tree_limits_blocks_bytes_entries_and_symlinks() {
+        let runtime_dir = secure_tmp::get_secure_runtime_dir().expect("runtime dir");
+        let mut guard = create_private_staging_dir(&runtime_dir).expect("stage dir");
+        let stage = guard.path().to_path_buf();
+
+        fs::write(stage.join("a.txt"), vec![b'x'; 512]).unwrap();
+        fs::write(stage.join("b.txt"), vec![b'y'; 512]).unwrap();
+
+        let (entries, bytes) = measure_dir_tree_limits(&stage, 10, 2048, false).unwrap();
+        assert_eq!((entries, bytes), (2, 1024));
+
+        // Exceeds byte limit
+        assert!(measure_dir_tree_limits(&stage, 10, 1000, false).is_err());
+        // Exceeds entry limit
+        assert!(measure_dir_tree_limits(&stage, 1, 2048, false).is_err());
+
+        // Rejects symlink inside extracted tree
+        std::os::unix::fs::symlink("/etc/passwd", stage.join("evil_link")).unwrap();
+        assert!(measure_dir_tree_limits(&stage, 10, 2048, false).is_err());
+
+        guard.disarm();
+        remove_dir_all_force(&stage);
+        assert!(!stage.exists());
+    }
+
+    #[test]
+    fn test_extract_archive_single_copy_and_live_limits() {
+        let runtime_dir = secure_tmp::get_secure_runtime_dir().expect("runtime dir");
+        let work_guard = create_private_staging_dir(&runtime_dir).expect("work dir");
+        let work = work_guard.path();
+
+        // Build a real ZIP with 2 files totaling 2048 bytes
+        let f1 = work.join("one.txt");
+        let f2 = work.join("two.txt");
+        fs::write(&f1, vec![b'A'; 1024]).unwrap();
+        fs::write(&f2, vec![b'B'; 1024]).unwrap();
+
+        let zip_path = work.join("sample.zip");
+        let status = Command::new("zip")
+            .current_dir(work)
+            .args(["-q", "sample.zip", "one.txt", "two.txt"])
+            .status()
+            .expect("zip command");
+        assert!(status.success());
+
+        // 1. Succeeds within limits and cleans up private copy & staging dir
+        let (out_dir, entries, bytes) = extract_archive_with_limits(
+            &zip_path,
+            work,
+            "sample",
+            &runtime_dir,
+            1024 * 1024,
+            10,
+            4096,
+            Duration::from_secs(15),
+        )
+        .expect("extract within limits");
+        assert_eq!((entries, bytes), (2, 2048));
+        assert!(out_dir.join("one.txt").exists());
+        assert!(out_dir.join("two.txt").exists());
+
+        // 2. Rejects when expanded byte limit is too small
+        assert!(extract_archive_with_limits(
+            &zip_path,
+            work,
+            "sample",
+            &runtime_dir,
+            1024 * 1024,
+            10,
+            1000,
+            Duration::from_secs(15),
+        )
+        .is_err());
+
+        // 3. Rejects when entry limit is too small
+        assert!(extract_archive_with_limits(
+            &zip_path,
+            work,
+            "sample",
+            &runtime_dir,
+            1024 * 1024,
+            1,
+            4096,
+            Duration::from_secs(15),
+        )
+        .is_err());
+
+        // 4. Directly verify live extraction monitor + RLIMIT_FSIZE (even if headers were bypassed)
+        {
+            let stage = create_private_staging_dir(work).expect("stage");
+            let mut cmd = Command::new("unzip");
+            cmd.args([
+                "-q",
+                "-n",
+                zip_path.to_str().unwrap(),
+                "-d",
+                stage.path().to_str().unwrap(),
+            ]);
+            let err = run_extract_with_live_limits(
+                &mut cmd,
+                stage.path(),
+                Duration::from_secs(15),
+                10,
+                1500, // less than 2048 total bytes across two 1024B files
+            )
+            .expect_err("live extractor monitor must reject expanded byte breach");
+            assert!(err.contains("expanded size"));
+        }
+
+        // 5. Verify live extraction monitor enforces entry count breach directly
+        {
+            let stage = create_private_staging_dir(work).expect("stage");
+            let mut cmd = Command::new("unzip");
+            cmd.args([
+                "-q",
+                "-n",
+                zip_path.to_str().unwrap(),
+                "-d",
+                stage.path().to_str().unwrap(),
+            ]);
+            let err = run_extract_with_live_limits(
+                &mut cmd,
+                stage.path(),
+                Duration::from_secs(15),
+                1, // less than 2 extracted files
+                4096,
+            )
+            .expect_err("live extractor monitor must reject entry count breach");
+            assert!(err.contains("entry limit"));
+        }
+
+        // 6. Verify zero stray .omarchy_pie_stage_* directories remain in work dir
+        for entry in fs::read_dir(work).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            assert!(
+                !name.starts_with(".omarchy_pie_stage_"),
+                "stray staging directory left behind: {}",
+                name
+            );
+        }
     }
 }
